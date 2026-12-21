@@ -1,0 +1,617 @@
+"""Mexe-Boneco: editor de animação 2D com bonecos articulados (PySide6)."""
+import sys, os, json, math, base64, copy, time, subprocess
+from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
+from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction)
+from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
+    QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
+    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
+
+PI = math.pi
+INK = '#14213d'
+rd = math.degrees
+RH = QPainter.RenderHint
+PEN = (Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin)
+
+SK = {
+    'boneco': [('torso', 'r', 70, PI), ('head', 'torso', 22, 0), ('la1', 'torso', 45, PI - .4), ('la2', 'la1', 40, .1),
+               ('ra1', 'torso', 45, PI + .4), ('ra2', 'ra1', 40, -.1), ('ll1', 'r', 50, .15), ('ll2', 'll1', 50, -.05),
+               ('rl1', 'r', 50, -.15), ('rl2', 'rl1', 50, .05)],
+    'gato': [('body', 'r', 60, PI / 2), ('neck', 'body', 22, .83), ('head', 'neck', 10, -.7), ('t1', 'r', 28, -2.2),
+             ('t2', 't1', 26, -.5), ('fl1', 'body', 26, -1.47), ('fl2', 'fl1', 24, .1), ('fr1', 'body', 26, -1.3),
+             ('fr2', 'fr1', 24, .1), ('hl1', 'r', 26, .2), ('hl2', 'hl1', 24, -.3), ('hr1', 'r', 26, -.05),
+             ('hr2', 'hr1', 24, -.2)],
+}
+PROPS = {'bola': ('Bola', '⚽', 22), 'caixa': ('Caixa', '📦', 24), 'arvore': ('Árvore', '🌳', 50),
+         'casa': ('Casa', '🏠', 50), 'sol': ('Sol', '☀️', 0), 'nuvem': ('Nuvem', '☁️', 0),
+         'estrela': ('Estrela', '⭐', 0), 'coracao': ('Coração', '❤️', 0), 'balao': ('Balão de fala', '💬', 0)}
+PROP_Y = {'bola': 328, 'caixa': 326, 'arvore': 300, 'casa': 300, 'sol': 60, 'nuvem': 70, 'estrela': 120,
+          'coracao': 120, 'balao': 80}
+BK = {'arvore', 'casa', 'sol', 'nuvem'}
+LB = {'torso': 'Tronco', 'head': 'Cabeça', 'la1': 'Braço E', 'la2': 'Antebraço E', 'ra1': 'Braço D',
+      'ra2': 'Antebraço D', 'll1': 'Coxa E', 'll2': 'Perna E', 'rl1': 'Coxa D', 'rl2': 'Perna D', 'body': 'Corpo',
+      'neck': 'Pescoço', 't1': 'Rabo 1', 't2': 'Rabo 2', 'fl1': 'Pata diant. E', 'fl2': 'Pé diant. E',
+      'fr1': 'Pata diant. D', 'fr2': 'Pé diant. D', 'hl1': 'Pata tras. E', 'hl2': 'Pé tras. E',
+      'hr1': 'Pata tras. D', 'hr2': 'Pé tras. D'}
+CH = {}  # personagens criados: id -> {'id','name','parts'}
+
+
+def data_dir():
+    base = os.environ.get('MB_DATA') or os.path.join(os.environ.get('APPDATA') or os.path.expanduser('~/.config'), 'MexeBoneco')
+    os.makedirs(base, exist_ok=True)
+    return base
+
+
+def save_chars():
+    with open(os.path.join(data_dir(), 'personagens.json'), 'w', encoding='utf-8') as f:
+        json.dump(list(CH.values()), f)
+
+
+def load_chars():
+    try:
+        with open(os.path.join(data_dir(), 'personagens.json'), encoding='utf-8') as f:
+            for c in json.load(f):
+                CH[c['id']] = c
+    except (OSError, ValueError):
+        pass
+
+
+def is_cu(k): return k[:1] == 'c' and k[1:].isdigit()
+def is_sk(k): return k in SK or is_cu(k)
+def bones_of(k):
+    if k in SK: return SK[k]
+    return [(x['id'], x['p'], x['len'], x['ang']) for x in CH[int(k[1:])]['parts']]
+def def_a(k): return {b[0]: b[3] for b in bones_of(k)}
+def kind_name(k): return PROPS[k][0] if k in PROPS else ('Boneco' if k == 'boneco' else 'Gato' if k == 'gato' else CH[int(k[1:])]['name'])
+def kind_h(k):
+    if k in PROPS: return PROPS[k][2]
+    o = fk({'a': def_a(k)}, bones_of(k))
+    return max(0, round(max(v['y1'] for n, v in o.items() if n != 'r')))
+def da(x, y): return (y - x + PI) % (2 * PI) - PI
+
+
+def fk(q, bones):
+    o = {'r': {'abs': 0.0, 'x1': 0.0, 'y1': 0.0}}
+    for n, par, ln, _ in bones:
+        P = o[par]
+        ab = P['abs'] + q['a'].get(n, 0)
+        x0, y0 = (0.0, 0.0) if par == 'r' else (P['x1'], P['y1'])
+        o[n] = {'x0': x0, 'y0': y0, 'x1': x0 + math.sin(ab) * ln, 'y1': y0 + math.cos(ab) * ln, 'abs': ab}
+    return o
+
+
+def W(q, x, y):
+    c, s = math.cos(q['r']), math.sin(q['r'])
+    return q['x'] + (x * c - y * s) * q['s'], q['y'] + (x * s + y * c) * q['s']
+
+
+def bounce(u):
+    n, d = 7.5625, 2.75
+    if u < 1 / d: return n * u * u
+    if u < 2 / d: u -= 1.5 / d; return n * u * u + .75
+    if u < 2.5 / d: u -= 2.25 / d; return n * u * u + .9375
+    u -= 2.625 / d; return n * u * u + .984375
+EASE = {'lin': lambda u: u, 'io': lambda u: 2 * u * u if u < .5 else 1 - (-2 * u + 2) ** 2 / 2, 'bounce': bounce}
+
+# ---------------- imagens ----------------
+_IMG, _MIP = {}, {}
+def qimg(s):
+    if s not in _IMG: _IMG[s] = QImage.fromData(base64.b64decode(s))
+    return _IMG[s]
+def to_b64(im):
+    from PySide6.QtCore import QBuffer, QIODevice
+    b = QBuffer(); b.open(QIODevice.OpenModeFlag.WriteOnly); im.save(b, 'PNG')
+    return base64.b64encode(bytes(b.data())).decode()
+def mip(s, tw):
+    im = qimg(s); lv, w = 0, im.width()
+    while w / 2 >= tw and lv < 6: w /= 2; lv += 1
+    if not lv: return im
+    if (s, lv) not in _MIP:
+        _MIP[(s, lv)] = im.scaledToWidth(max(1, im.width() >> lv), Qt.TransformationMode.SmoothTransformation)
+    return _MIP[(s, lv)]
+
+
+# ---------------- desenho ----------------
+def st(p, fill=None, line=INK, w=4):
+    p.setPen(QPen(QColor(line), w, *PEN) if line else Qt.PenStyle.NoPen)
+    p.setBrush(QColor(fill) if fill else Qt.BrushStyle.NoBrush)
+def circ(p, x, y, r): p.drawEllipse(QPointF(x, y), r, r)
+def seg(p, a, b, c, d): p.drawLine(QPointF(a, b), QPointF(c, d))
+def poly(p, pts): p.drawPolygon(QPolygonF([QPointF(*a) for a in pts]))
+def rect(p, x, y, w, h): p.drawRect(QRectF(x, y, w, h))
+
+
+def draw_parts(p, parts, q):
+    o = fk(q, [(x['id'], x['p'], x['len'], x['ang']) for x in parts])
+    for x in sorted(parts, key=lambda z: z['z']):
+        e = o[x['id']]; sh = x['sh']
+        if sh == 'img':
+            if not x.get('img'): continue
+            im = qimg(x['img'])
+            if im.isNull(): continue
+            t = x.get('t', 1.0)
+            k = x['sz'] / max(im.width(), im.height())
+            p.save(); p.translate(e['x0'] + (e['x1'] - e['x0']) * t, e['y0'] + (e['y1'] - e['y0']) * t)
+            p.rotate(-rd(e['abs'] - x.get('r0', 0)) + x.get('rot', 0))
+            if x.get('flip'): p.scale(-1, 1)
+            tr = p.worldTransform(); tw = im.width() * k * math.hypot(tr.m11(), tr.m12())
+            w, h = im.width() * k, im.height() * k
+            p.drawImage(QRectF(-w / 2, -h / 2, w, h), mip(x['img'], tw))
+            p.restore(); continue
+        if sh in ('oval', 'rect'):
+            p.save(); p.translate((e['x0'] + e['x1']) / 2, (e['y0'] + e['y1']) / 2); p.rotate(rd(PI / 2 - e['abs']))
+            st(p, x['c'], INK, 3)
+            if sh == 'oval': p.drawEllipse(QPointF(0, 0), x['len'] / 2 + x['w'] * .25, x['w'] / 2)
+            else: rect(p, -x['len'] / 2 - x['w'] * .2, -x['w'] / 2, x['len'] + x['w'] * .4, x['w'])
+            p.restore(); continue
+        st(p, None, x['c'], x['w']); seg(p, e['x0'], e['y0'], e['x1'], e['y1'])
+        if sh == 'circulo':
+            R = x['rad']; cx_, cy_ = e['x1'] + math.sin(e['abs']) * R * .7, e['y1'] + math.cos(e['abs']) * R * .7
+            st(p, x['c'], INK, 3); circ(p, cx_, cy_, R)
+            f = int(x.get('face', 0))
+            if f:
+                p.save(); p.translate(cx_, cy_); p.rotate(rd(PI - e['abs'] if f == 1 else PI / 2 - e['abs']))
+                ex = [(-R * .4, -R * .1), (R * .4, -R * .1)] if f == 1 else [(R * .4, -R * .2), (-R * .2, -R * .2)]
+                st(p, INK, None)
+                for a, b in ex: circ(p, a, b, max(2, R * .13))
+                st(p, None, INK, 2.5)
+                if f == 1: p.drawArc(QRectF(-R * .35, R * .25 - R * .35, R * .7, R * .7), int(-.25 * 16 * 180 / PI), int(-(PI - .5) * 16 * 180 / PI))
+                else: seg(p, R * .2, R * .4, R * .7, R * .35)
+                p.restore()
+
+
+def d_boneco(p, app, ob, q):
+    o = fk(q, SK['boneco']); ch = app.ch
+    for n, *_ in SK['boneco']:
+        if n == 'head': continue
+        e = o[n]; st(p, None, ch, 9); seg(p, e['x0'], e['y0'], e['x1'], e['y1'])
+    h = o['head']; hx, hy = h['x1'] + math.sin(h['abs']) * 16, h['y1'] + math.cos(h['abs']) * 16
+    st(p, None, ch, 9); seg(p, h['x0'], h['y0'], h['x1'], h['y1'])
+    st(p, app.bg, ch, 6); circ(p, hx, hy, 19)
+    st(p, ch, None)
+    px, py = math.cos(h['abs']), -math.sin(h['abs'])
+    for s in (-1, 1): circ(p, hx + px * 7 * s + math.sin(h['abs']) * 4, hy + py * 7 * s + math.cos(h['abs']) * 4, 2.6)
+
+
+def d_gato(p, app, ob, q):
+    o = fk(q, SK['gato']); F, D = '#e9893a', '#c06a22'
+    def L(n, w, c): e = o[n]; st(p, None, c, w); seg(p, e['x0'], e['y0'], e['x1'], e['y1'])
+    for n, w in (('fr1', 8), ('fr2', 7), ('hr1', 9), ('hr2', 7)): L(n, w, D)
+    for n, w, c in (('t1', 8, F), ('t2', 7, F), ('body', 26, F), ('neck', 15, F), ('fl1', 8, F), ('fl2', 7, F), ('hl1', 10, F), ('hl2', 7, F)): L(n, w, c)
+    h = o['head']; hx, hy = h['x1'] + math.sin(h['abs']) * 6, h['y1'] + math.cos(h['abs']) * 6
+    p.save(); p.translate(hx, hy); p.rotate(rd(PI / 2 - h['abs'])); st(p, F, INK, 3)
+    for t in ((-10, -8, -8, -23, 0, -12), (2, -12, 9, -22, 12, -6)): poly(p, [(t[0], t[1]), (t[2], t[3]), (t[4], t[5])])
+    circ(p, 0, 0, 14); st(p, INK, None); circ(p, 5, -3, 2.4); circ(p, -3, -3, 2.4); st(p, '#ff8fab', None); circ(p, 12, 2, 2)
+    p.restore()
+
+
+def d_prop(p, app, ob, q):
+    k = ob['k']
+    if k == 'bola':
+        st(p, '#ff5d3a'); circ(p, 0, 0, 22); st(p, None); seg(p, -22, 0, 22, 0)
+        pa = QPainterPath(QPointF(0, -22)); pa.quadTo(14, 0, 0, 22); p.drawPath(pa)
+    elif k == 'caixa':
+        st(p, '#d9a15b'); rect(p, -24, -24, 48, 48); seg(p, -24, -24, 24, 24); seg(p, 24, -24, -24, 24)
+    elif k == 'arvore':
+        st(p, '#8b5a2b'); rect(p, -9, 0, 18, 50); st(p, '#3fa34d')
+        for c in ((0, -32, 36), (-26, -6, 26), (26, -6, 26)): circ(p, *c)
+    elif k == 'casa':
+        st(p, '#ffd6a5'); rect(p, -45, -5, 90, 55); st(p, '#ff5d3a'); poly(p, [(-55, -5), (0, -55), (55, -5)])
+        st(p, '#8b5a2b'); rect(p, -9, 20, 18, 30)
+    elif k == 'sol':
+        st(p, None)
+        for i in range(8): a = i * PI / 4; seg(p, math.cos(a) * 30, math.sin(a) * 30, math.cos(a) * 42, math.sin(a) * 42)
+        st(p, '#ffb703'); circ(p, 0, 0, 24)
+    elif k == 'nuvem':
+        cs = ((-24, 5, 18), (0, -6, 24), (24, 5, 18)); st(p, None)
+        for c in cs: circ(p, *c)
+        st(p, '#ffffff', None)
+        for c in cs: circ(p, *c)
+        rect(p, -24, -1, 48, 22)
+    elif k == 'estrela':
+        st(p, '#ffb703'); poly(p, [(math.cos(-PI / 2 + i * PI / 5) * (12 if i % 2 else 28), math.sin(-PI / 2 + i * PI / 5) * (12 if i % 2 else 28)) for i in range(10)])
+    elif k == 'coracao':
+        st(p, '#ff4d6d'); pa = QPainterPath(QPointF(0, 22)); pa.cubicTo(-36, -2, -24, -30, 0, -12); pa.cubicTo(24, -30, 36, -2, 0, 22); p.drawPath(pa)
+    elif k == 'balao':
+        st(p, '#ffffff'); poly(p, [(-14, 22), (-26, 46), (6, 26)]); p.drawEllipse(QRectF(-64, -28, 128, 56))
+        st(p, '#ffffff', None); rect(p, -14, 20, 18, 6)
+        f = QFont(); f.setPixelSize(16); f.setBold(True); p.setFont(f); p.setPen(QColor(INK))
+        p.drawText(QRectF(-58, -14, 116, 28), Qt.AlignmentFlag.AlignCenter, ob.get('t', ''))
+
+
+def draw_kind(p, app, ob, q):
+    k = ob['k']
+    if k == 'boneco': d_boneco(p, app, ob, q)
+    elif k == 'gato': d_gato(p, app, ob, q)
+    elif k in PROPS: d_prop(p, app, ob, q)
+    elif is_cu(k) and int(k[1:]) in CH: draw_parts(p, CH[int(k[1:])]['parts'], q)
+
+
+class Stage(QWidget):
+    def __init__(s, m):
+        super().__init__(); s.m = m; s.setMinimumSize(640, 400); s.drag = None
+        s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+    def geo(s):
+        sc = min(s.width() / 640, s.height() / 400); return sc, (s.width() - 640 * sc) / 2, (s.height() - 400 * sc) / 2
+    def pt(s, e):
+        sc, ox, oy = s.geo(); return (e.position().x() - ox) / sc, (e.position().y() - oy) / sc
+    def paintEvent(s, e):
+        p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform)
+        p.fillRect(s.rect(), QColor('#cfd9e6')); sc, ox, oy = s.geo(); p.translate(ox, oy); p.scale(sc, sc)
+        p.setClipRect(QRectF(0, 0, 640, 400)); s.m.paint_scene(p, s.m.cur, not s.m.playing, s.m.sel, s.drag)
+    def mousePressEvent(s, e):
+        if e.button() == Qt.MouseButton.LeftButton and not s.m.playing: s.drag = s.m.on_press(*s.pt(e)); s.update()
+    def mouseMoveEvent(s, e):
+        if s.drag: s.m.on_move(s.drag, *s.pt(e)); s.update()
+    def mouseReleaseEvent(s, e):
+        if s.drag: s.drag = None; s.m.on_release()
+        s.update()
+
+
+class Track(QWidget):
+    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(26)
+    def pos(s, t): return 10 + t / max(1, s.m.N - 1) * (s.width() - 20)
+    def paintEvent(s, e):
+        p = QPainter(s)
+        for k in s.m.K:
+            x = s.pos(k['t']); on = k['t'] == s.m.frame
+            p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#ffb703')); p.drawRoundedRect(QRectF(x - 8, 2, 16, 22), 5, 5)
+    def mousePressEvent(s, e):
+        for k in s.m.K:
+            if abs(e.position().x() - s.pos(k['t'])) < 10: s.m.go(k['t']); return
+
+
+# ---------------- janela principal ----------------
+class Main(QMainWindow):
+    def __init__(s):
+        super().__init__(); s.setWindowTitle('Mexe-Boneco'); s.resize(1180, 760)
+        s.OB, s.uid, s.sel, s.K, s.cur = [], 1, None, [], {}
+        s.N, s.fps, s.frame, s.playing, s.t0 = 48, 12, 0, False, 0.0
+        s.bg, s.ch, s.busy = '#ffffff', '#14213d', False
+        s.build_ui(); s.build_menu(); s.rebuild_lib()
+        s.timer = QTimer(s); s.timer.timeout.connect(s.tick); s.new_scene()
+
+    # ---- interface ----
+    def build_ui(s):
+        c = QWidget(); s.setCentralWidget(c); h = QHBoxLayout(c)
+        side = QWidget(); side.setFixedWidth(232); sv = QVBoxLayout(side); sv.setContentsMargins(0, 0, 0, 0)
+        t = QLabel('<b>Objetos</b>'); sv.addWidget(t)
+        b = QPushButton('🎨 Criar personagem'); b.setObjectName('key'); b.clicked.connect(lambda: s.open_editor(None)); sv.addWidget(b)
+        s.snap = QCheckBox('Ímã: encaixar no ponto mais próximo'); s.snap.setChecked(True); sv.addWidget(s.snap)
+        sc = QScrollArea(); sc.setWidgetResizable(True); s.libw = QWidget(); s.lib = QGridLayout(s.libw); sc.setWidget(s.libw); sv.addWidget(sc, 1)
+        s.selp = QFrame(); s.selp.setFrameShape(QFrame.Shape.StyledPanel); sl = QVBoxLayout(s.selp)
+        s.sn = QLabel(); sl.addWidget(s.sn)
+        s.sz = s.slider(40, 500, 100, s.on_size); s.rt = s.slider(-180, 180, 0, s.on_rot)
+        sl.addWidget(QLabel('Tamanho')); sl.addWidget(s.sz); sl.addWidget(QLabel('Giro')); sl.addWidget(s.rt)
+        s.tx = QLineEdit(); s.tx.setMaxLength(24); s.tx.textChanged.connect(s.on_text); sl.addWidget(s.tx)
+        s.bed = QPushButton('✎ Editar personagem'); s.bed.clicked.connect(s.edit_sel); sl.addWidget(s.bed)
+        d = QPushButton('Remover da cena'); d.clicked.connect(s.del_sel); sl.addWidget(d)
+        sv.addWidget(s.selp); h.addWidget(side)
+        col = QVBoxLayout(); h.addLayout(col, 1)
+        s.stage = Stage(s); col.addWidget(s.stage, 1)
+        s.track = Track(s); col.addWidget(s.track)
+        s.scrub = s.slider(0, 47, 0, s.on_scrub); col.addWidget(s.scrub)
+        s.info = QLabel(); col.addWidget(s.info)
+        r1 = QHBoxLayout(); col.addLayout(r1)
+        s.bplay = QPushButton('▶ Reproduzir'); s.bplay.setObjectName('go'); s.bplay.clicked.connect(s.toggle_play); r1.addWidget(s.bplay)
+        s.loop = QCheckBox('Repetir'); s.loop.setChecked(True); r1.addWidget(s.loop)
+        for txt, fn, nm in (('+ Quadro-chave', s.add_key, 'key'), ('Remover quadro-chave', s.del_key, ''), ('Limpar tudo', s.new_scene, '')):
+            bb = QPushButton(txt); bb.setObjectName(nm); bb.clicked.connect(fn); r1.addWidget(bb)
+        r1.addStretch()
+        r2 = QHBoxLayout(); col.addLayout(r2)
+        r2.addWidget(QLabel('Modelo do boneco')); s.tpl = QComboBox(); s.tpl.addItem('Escolher…', ''); [s.tpl.addItem(a, b) for a, b in (('Andar', 'walk'), ('Acenar', 'wave'), ('Pular', 'jump'))]
+        s.tpl.activated.connect(s.apply_tpl); r2.addWidget(s.tpl)
+        r2.addWidget(QLabel('Suavização')); s.ease = QComboBox(); [s.ease.addItem(a, b) for a, b in (('Linear', 'lin'), ('Suave', 'io'), ('Quique', 'bounce'))]
+        s.ease.setCurrentIndex(1); s.ease.currentIndexChanged.connect(lambda: s.go(s.frame)); r2.addWidget(s.ease)
+        r2.addWidget(QLabel('FPS')); s.sfps = QSpinBox(); s.sfps.setRange(4, 30); s.sfps.setValue(12); s.sfps.valueChanged.connect(lambda v: setattr(s, 'fps', v)); r2.addWidget(s.sfps)
+        r2.addWidget(QLabel('Quadros')); s.snf = QSpinBox(); s.snf.setRange(8, 240); s.snf.setValue(48); s.snf.valueChanged.connect(s.set_frames); r2.addWidget(s.snf)
+        for txt, key in (('Cor do fundo', 'bg'), ('Cor do boneco', 'ch')):
+            bb = QPushButton(txt); bb.clicked.connect(lambda _=0, k=key: s.pick(k)); r2.addWidget(bb)
+        r2.addStretch()
+        s.setStyleSheet("QPushButton{border:2px solid #14213d;border-radius:8px;padding:5px 10px;background:#fff;font-weight:600}"
+                        "QPushButton:hover{background:#eef3f8}QPushButton#go{background:#ff5d3a;color:#fff;border-color:#ff5d3a}"
+                        "QPushButton#key{background:#ffb703;border-color:#ffb703}")
+
+    def slider(s, lo, hi, v, cb):
+        w = QSlider(Qt.Orientation.Horizontal); w.setRange(lo, hi); w.setValue(v); w.valueChanged.connect(cb); return w
+
+    def build_menu(s):
+        m = s.menuBar().addMenu('Arquivo')
+        for txt, fn in (('Novo', s.new_scene), ('Abrir projeto…', s.open_project), ('Salvar projeto…', s.save_project), ('Exportar vídeo MP4…', s.export_mp4)):
+            a = QAction(txt, s); a.triggered.connect(lambda _=0, f=fn: f()); m.addAction(a)
+
+    def rebuild_lib(s):
+        while s.lib.count():
+            w = s.lib.takeAt(0).widget(); w.setParent(None); w.deleteLater()
+        kinds = ['boneco', 'gato'] + list(PROPS) + ['c%d' % i for i in sorted(CH)]
+        for i, k in enumerate(kinds):
+            cell = QWidget(); cl_ = QVBoxLayout(cell); cl_.setContentsMargins(0, 0, 0, 0); cl_.setSpacing(1)
+            emo = {'boneco': '🕺', 'gato': '🐱'}.get(k) or (PROPS[k][1] if k in PROPS else '🎨')
+            b = QPushButton(emo + '\n' + kind_name(k)); b.clicked.connect(lambda _=0, kk=k: s.add_obj(kk)); cl_.addWidget(b)
+            if is_cu(k):
+                e = QPushButton('✎ Editar'); e.clicked.connect(lambda _=0, kk=k: s.open_editor(int(kk[1:]))); cl_.addWidget(e)
+            s.lib.addWidget(cell, i // 2, i % 2)
+        s.lib.setRowStretch(len(kinds), 1)
+
+    # ---- modelo ----
+    def fix(s, p):
+        for ob in s.OB:
+            if ob['id'] not in p: p[ob['id']] = copy.deepcopy(ob['b'])
+        return p
+
+    def pose_at(s, f):
+        K = s.K
+        if not K: return s.fix({})
+        a = b = None
+        for k in K:
+            if k['t'] <= f: a = k
+            if k['t'] >= f and b is None: b = k
+        if a is None: return s.fix(copy.deepcopy(b['p']))
+        if b is None or a is b: return s.fix(copy.deepcopy(a['p']))
+        u = EASE[s.ease.currentData()]((f - a['t']) / (b['t'] - a['t'])); r = copy.deepcopy(a['p'])
+        for i, Z in b['p'].items():
+            A = a['p'].get(i)
+            if not A: continue
+            n = {'x': A['x'] + (Z['x'] - A['x']) * u, 'y': A['y'] + (Z['y'] - A['y']) * u, 's': A['s'] + (Z['s'] - A['s']) * u,
+                 'r': A['r'] + da(A['r'], Z['r']) * u}
+            if 'a' in A and 'a' in Z: n['a'] = {k: A['a'][k] + da(A['a'][k], Z['a'].get(k, A['a'][k])) * u for k in A['a']}
+            r[i] = n
+        return s.fix(r)
+
+    def set_key(s, t, p):
+        e = {'t': t, 'p': copy.deepcopy(s.fix(p))}
+        for i, k in enumerate(s.K):
+            if k['t'] == t: s.K[i] = e; return
+        s.K.append(e); s.K.sort(key=lambda k: k['t'])
+
+    def go(s, f):
+        s.frame = max(0, min(s.N - 1, f)); s.cur = s.pose_at(s.frame); s.refresh()
+
+    def refresh(s):
+        s.busy = True
+        s.scrub.setRange(0, s.N - 1); s.scrub.setValue(s.frame)
+        s.info.setText('Quadro %d / %d     %d quadro(s)-chave' % (s.frame + 1, s.N, len(s.K)))
+        ob = s.ob_of(s.sel); s.selp.setVisible(bool(ob))
+        if ob:
+            q = s.cur.get(ob['id'], ob['b']); s.sn.setText('<b>%s</b>' % kind_name(ob['k']))
+            s.sz.setValue(round(q['s'] * 100)); s.rt.setValue(round(rd(q['r'])))
+            s.tx.setVisible(ob['k'] == 'balao'); s.tx.setText(ob.get('t', '')); s.bed.setVisible(is_cu(ob['k']))
+        s.busy = False; s.track.update(); s.stage.update()
+
+    def ob_of(s, i): return next((o for o in s.OB if o['id'] == i), None)
+
+    def new_scene(s):
+        s.stop(); s.OB, s.K, s.cur, s.sel, s.frame = [], [], {}, None, 0
+        s.add_obj('boneco'); s.go(0)
+
+    def add_obj(s, k):
+        s.stop(); n = len(s.OB); b = {'x': 120 + (n * 80) % 400, 'y': PROP_Y.get(k, 350 - kind_h(k)), 's': 1.0, 'r': 0.0}
+        if is_sk(k): b['a'] = def_a(k)
+        ob = {'id': s.uid, 'k': k, 't': 'Oi!', 'b': b}; s.uid += 1
+        if k == 'boneco' and not n: b['x'] = 320
+        s.snap_p(ob, b); s.OB.append(ob)
+        for kk in s.K: s.fix(kk['p'])
+        s.fix(s.cur); s.sel = ob['id']; s.refresh()
+
+    def snap_p(s, ob, q):
+        if not s.snap.isChecked(): return
+        q['x'] = max(0, min(640, round(q['x'] / 40) * 40)); y = round(q['y'] / 40) * 40; h = kind_h(ob['k'])
+        if h:
+            g = 350 - h * q['s']
+            if abs(q['y'] - g) < abs(q['y'] - y): y = g
+        q['y'] = max(0, min(400, y))
+
+    # ---- desenho da cena ----
+    def paint_scene(s, p, cur, handles, sel, drag):
+        p.fillRect(QRectF(0, 0, 640, 400), QColor(s.bg)); p.setPen(QPen(QColor(120, 140, 170, 46), 1))
+        for i in range(0, 641, 40): p.drawLine(i, 0, i, 400)
+        for j in range(0, 401, 40): p.drawLine(0, j, 640, j)
+        if drag and not drag['bone'] and s.snap.isChecked():
+            st(p, '#ff5d3a', None)
+            for i in range(0, 641, 40):
+                for j in range(0, 401, 40): circ(p, i, j, 2.5)
+        p.setPen(QPen(QColor('#2a9d8f'), 4)); p.drawLine(0, 350, 640, 350)
+        for bk in (True, False):
+            for ob in s.OB:
+                if (ob['k'] in BK) != bk or ob['id'] not in cur: continue
+                q = cur[ob['id']]; p.save(); p.translate(q['x'], q['y']); p.rotate(rd(q['r'])); p.scale(q['s'], q['s'])
+                st(p); draw_kind(p, s, ob, q); p.restore()
+                if handles and sel == ob['id']:
+                    p.setPen(QPen(QColor('#ff5d3a'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, q['x'], q['y'], 32 * q['s'] + 4)
+        if handles:
+            for ob in s.OB:
+                if not is_sk(ob['k']) or ob['id'] not in cur: continue
+                q = cur[ob['id']]; o = fk(q, bones_of(ob['k']))
+                for n, *_ in bones_of(ob['k']):
+                    x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
+                st(p, '#ffb703', INK, 2.5); circ(p, q['x'], q['y'], 9)
+
+    # ---- mouse na cena ----
+    def on_press(s, x, y):
+        hit = None
+        for ob in reversed(s.OB):
+            if not is_sk(ob['k']) or ob['id'] not in s.cur: continue
+            q = s.cur[ob['id']]; bs = bones_of(ob['k']); o = fk(q, bs)
+            for n, *_ in bs:
+                wx, wy = W(q, o[n]['x1'], o[n]['y1'])
+                if math.hypot(x - wx, y - wy) < 18: hit = {'id': ob['id'], 'bone': n}; break
+            if hit: break
+        if not hit:
+            for ob in reversed(s.OB):
+                q = s.cur.get(ob['id'])
+                if q and math.hypot(x - q['x'], y - q['y']) < (20 if is_sk(ob['k']) else 30) * max(.7, q['s']):
+                    hit = {'id': ob['id'], 'bone': None, 'off': (q['x'] - x, q['y'] - y)}; break
+        s.sel = hit['id'] if hit else None; s.refresh(); return hit
+
+    def on_move(s, d, x, y):
+        ob = s.ob_of(d['id']); q = s.cur.get(d['id'])
+        if not ob or not q: return
+        if d['bone']:
+            bs = bones_of(ob['k']); o = fk(q, bs); par = next(b[1] for b in bs if b[0] == d['bone'])
+            c, sn = math.cos(q['r']), math.sin(q['r']); dx, dy = (x - q['x']) / q['s'], (y - q['y']) / q['s']
+            lx, ly = dx * c + dy * sn, -dx * sn + dy * c; e = o[d['bone']]
+            q['a'][d['bone']] = math.atan2(lx - e['x0'], ly - e['y0']) - o[par]['abs']
+        else:
+            q['x'], q['y'] = x + d['off'][0], y + d['off'][1]; s.snap_p(ob, q)
+            q['x'] = max(0, min(640, q['x'])); q['y'] = max(0, min(400, q['y']))
+
+    def on_release(s): s.set_key(s.frame, s.cur); s.refresh()
+
+    # ---- painel do objeto ----
+    def live(s): return not s.busy and not s.playing and s.sel in s.cur
+    def on_size(s, v):
+        if s.live(): s.cur[s.sel]['s'] = v / 100; s.set_key(s.frame, s.cur); s.stage.update(); s.track.update()
+    def on_rot(s, v):
+        if s.live(): s.cur[s.sel]['r'] = math.radians(v); s.set_key(s.frame, s.cur); s.stage.update(); s.track.update()
+    def on_text(s, t):
+        ob = s.ob_of(s.sel)
+        if ob and not s.busy: ob['t'] = t; s.stage.update()
+    def del_sel(s):
+        i = s.sel
+        if i is None: return
+        s.OB = [o for o in s.OB if o['id'] != i]
+        for k in s.K: k['p'].pop(i, None)
+        s.cur.pop(i, None); s.sel = None; s.refresh()
+    def edit_sel(s):
+        ob = s.ob_of(s.sel)
+        if ob and is_cu(ob['k']): s.open_editor(int(ob['k'][1:]))
+
+    # ---- linha do tempo e reprodução ----
+    def on_scrub(s, v):
+        if not s.busy: s.stop(); s.go(v)
+    def add_key(s): s.set_key(s.frame, s.cur); s.refresh()
+    def del_key(s): s.K = [k for k in s.K if k['t'] != s.frame]; s.go(s.frame)
+    def set_frames(s, v):
+        r = v / s.N; s.N = v
+        for k in s.K: k['t'] = min(v - 1, round(k['t'] * r))
+        s.go(min(s.frame, v - 1))
+    def pick(s, key):
+        c = QColorDialog.getColor(QColor(getattr(s, key)), s, 'Escolher cor')
+        if c.isValid(): setattr(s, key, c.name()); s.stage.update()
+    def toggle_play(s): s.stop() if s.playing else s.play()
+    def play(s):
+        if not s.K: return
+        s.playing = True; s.bplay.setText('❚❚ Pausar'); s.frame = 0; s.cur = s.pose_at(0); s.t0 = time.perf_counter(); s.timer.start(16)
+    def stop(s):
+        s.playing = False; s.timer.stop(); s.bplay.setText('▶ Reproduzir'); s.stage.update()
+    def tick(s):
+        f = int((time.perf_counter() - s.t0) * s.fps)
+        if f >= s.N:
+            if s.loop.isChecked(): s.t0 = time.perf_counter(); f = 0
+            else: s.stop(); s.go(s.N - 1); return
+        s.frame = f; s.cur = s.pose_at(f); s.busy = True; s.scrub.setValue(f); s.busy = False
+        s.info.setText('Quadro %d / %d' % (f + 1, s.N)); s.stage.update(); s.track.update()
+
+    def apply_tpl(s, _):
+        v = s.tpl.currentData(); s.tpl.setCurrentIndex(0)
+        if not v: return
+        s.stop(); tg = s.ob_of(s.sel) if (s.ob_of(s.sel) or {}).get('k') == 'boneco' else next((o for o in s.OB if o['k'] == 'boneco'), None)
+        if not tg: QMessageBox.information(s, 'Modelo', 'Coloque um boneco na cena para usar os modelos.'); return
+        base = copy.deepcopy(s.cur); y0 = base[tg['id']]['y']; s.K = []
+        for i in range(5):
+            p = copy.deepcopy(base); q = p[tg['id']]; a = q['a'] = def_a('boneco'); ph = i / 4 * 2 * PI
+            t = round(i / 4 * (s.N - 1)); sn, c = math.sin(ph), math.cos(ph)
+            if v == 'walk':
+                q['x'] = 90 + i / 4 * 460; a.update(ll1=.15 + .7 * sn, rl1=-.15 - .7 * sn, ll2=-.1 - .6 * max(0, c), rl2=-.1 - .6 * max(0, -c),
+                                                   la1=PI - .4 - .6 * sn, ra1=PI + .4 - .6 * sn, la2=.3, ra2=-.3)
+            if v == 'wave': a.update(ra1=PI + 2.6, ra2=.7 * sn, head=.12 * sn)
+            if v == 'jump':
+                up = (1 if i == 1 else .6) if i in (1, 3) else 0; q['y'] = y0 - up * 90
+                a.update(ll1=.15 + (-.2 if up else .3), ll2=-.5 if up else -.9, rl1=-.15 + (.2 if up else -.3), rl2=.5 if up else .9,
+                         la1=PI - .4 - up * 1.8, ra1=PI + .4 + up * 1.8)
+            s.set_key(t, p)
+        s.go(0)
+
+    # ---- arquivos ----
+    def project_dict(s):
+        used = {int(o['k'][1:]) for o in s.OB if is_cu(o['k'])}
+        return {'v': 1, 'N': s.N, 'fps': s.fps, 'bg': s.bg, 'ch': s.ch, 'uid': s.uid, 'objs': s.OB,
+                'keys': [{'t': k['t'], 'p': {str(i): q for i, q in k['p'].items()}} for k in s.K], 'chars': [CH[i] for i in used if i in CH]}
+
+    def save_project(s, path=None):
+        path = path or QFileDialog.getSaveFileName(s, 'Salvar projeto', 'animacao.mexe', 'Projeto Mexe-Boneco (*.mexe)')[0]
+        if path:
+            with open(path, 'w', encoding='utf-8') as f: json.dump(s.project_dict(), f)
+
+    def open_project(s, path=None):
+        path = path or QFileDialog.getOpenFileName(s, 'Abrir projeto', '', 'Projeto Mexe-Boneco (*.mexe)')[0]
+        if not path: return
+        with open(path, encoding='utf-8') as f: d = json.load(f)
+        s.stop()
+        for c in d.get('chars', []): CH.setdefault(c['id'], c)
+        save_chars(); s.rebuild_lib()
+        s.N, s.fps, s.bg, s.ch, s.uid, s.OB = d['N'], d['fps'], d['bg'], d['ch'], d['uid'], d['objs']
+        s.K = [{'t': k['t'], 'p': {int(i): q for i, q in k['p'].items()}} for k in d['keys']]
+        s.snf.blockSignals(True); s.snf.setValue(s.N); s.snf.blockSignals(False); s.sfps.setValue(s.fps)
+        s.sel = None; s.go(0)
+
+    def export_mp4(s, path=None, width=1280):
+        if not s.K: QMessageBox.information(s, 'Exportar', 'Crie uma animação antes de exportar.'); return False
+        path = path or QFileDialog.getSaveFileName(s, 'Exportar vídeo', 'animacao.mp4', 'Vídeo MP4 (*.mp4)')[0]
+        if not path: return False
+        try:
+            import imageio_ffmpeg; exe = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception: exe = 'ffmpeg'
+        Wd, Ht = width, width * 400 // 640
+        cmd = [exe, '-y', '-f', 'rawvideo', '-pix_fmt', 'rgba', '-s', '%dx%d' % (Wd, Ht), '-r', str(s.fps), '-i', '-', '-an',
+               '-c:v', 'libx264', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', path]
+        try:
+            pr = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                  creationflags=0x08000000 if os.name == 'nt' else 0)
+        except OSError as ex:
+            QMessageBox.warning(s, 'Exportar', 'Não foi possível iniciar o conversor de vídeo:\n%s' % ex); return False
+        for f in range(s.N):
+            im = QImage(Wd, Ht, QImage.Format.Format_RGBA8888_Premultiplied); p = QPainter(im)
+            p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform); p.scale(Wd / 640, Wd / 640)
+            s.paint_scene(p, s.pose_at(f), False, None, None); p.end(); pr.stdin.write(bytes(im.constBits()))
+        pr.stdin.close(); ok = pr.wait() == 0
+        if not ok: QMessageBox.warning(s, 'Exportar', 'O conversor de vídeo falhou.')
+        return ok
+
+    def open_editor(s, cid):
+        from editor import CharEditor
+        CharEditor(s, cid).exec()
+
+    def after_char(s, cid, oldM, new):
+        """Aplica o personagem salvo à cena (novo ou editado)."""
+        save_chars(); s.rebuild_lib(); k = 'c%d' % cid
+        if new: s.add_obj(k); return
+        parts = CH[cid]['parts']
+        def m(q):
+            if not q: return
+            q['a'] = {x['id']: (q['a'][x['id']] + x['ang'] - oldM[x['id']]) if x['id'] in q.get('a', {}) and x['id'] in oldM else x['ang'] for x in parts}
+        for ob in s.OB:
+            if ob['k'] == k:
+                m(ob['b'])
+                for pose in [s.cur] + [kk['p'] for kk in s.K]: m(pose.get(ob['id']))
+        s.refresh()
+
+    def drop_char(s, cid):
+        k = 'c%d' % cid; ids = [o['id'] for o in s.OB if o['k'] == k]
+        s.OB = [o for o in s.OB if o['k'] != k]
+        for kk in s.K:
+            for i in ids: kk['p'].pop(i, None)
+        for i in ids: s.cur.pop(i, None)
+        if s.sel in ids: s.sel = None
+        CH.pop(cid, None); save_chars(); s.rebuild_lib(); s.refresh()
+
+
+def smoke():
+    """Teste rápido usado no empacotamento: abre a janela e confere as dependências."""
+    try:
+        import editor, numpy, imageio_ffmpeg
+        return 0 if os.path.exists(imageio_ffmpeg.get_ffmpeg_exe()) else 1
+    except Exception:
+        return 1
+
+
+def main():
+    app = QApplication(sys.argv); app.setStyle('Fusion'); load_chars()
+    w = Main(); w.show()
+    if os.environ.get('MB_SMOKE'):
+        app.processEvents(); sys.exit(smoke())
+    sys.exit(app.exec())
+
+
+if __name__ == '__main__':
+    import mexe_boneco  # garante um único módulo compartilhado com o editor
+    mexe_boneco.main()
