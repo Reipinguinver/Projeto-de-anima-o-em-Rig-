@@ -55,6 +55,40 @@ def load_chars():
         pass
 
 
+SHAPES = {'linha', 'oval', 'rect', 'circulo', 'img'}
+def clean_char(d):
+    """Valida e limpa um personagem vindo de arquivo (de um amigo, por exemplo)."""
+    if not isinstance(d, dict) or d.get('formato') != 'mexe-personagem': raise ValueError('Este arquivo não é um personagem do Mexe-Boneco.')
+    parts = d.get('parts')
+    if not isinstance(parts, list) or not 1 <= len(parts) <= 200: raise ValueError('O personagem não tem partes válidas.')
+    def num(v, lo, hi, df):
+        return min(hi, max(lo, float(v))) if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v) else df
+    out, seen = [], set()
+    for x in parts:
+        if not isinstance(x, dict): raise ValueError('Estrutura de partes inválida.')
+        i, p = str(x.get('id', ''))[:20], str(x.get('p', 'r'))[:20]
+        if not i or i == 'r' or i in seen or (p != 'r' and p not in seen): raise ValueError('A estrutura de ossos do personagem é inválida.')
+        seen.add(i); c = str(x.get('c', '#2a9d8f')); c = c if QColor(c).isValid() else '#2a9d8f'
+        sh = x.get('sh') if x.get('sh') in SHAPES else 'linha'
+        part = dict(id=i, n=str(x.get('n', i))[:20], p=p, len=num(x.get('len'), 1, 300, 40), ang=num(x.get('ang'), -20, 20, 0.0),
+                    w=num(x.get('w'), 1, 80, 9), c=c, sh=sh, rad=num(x.get('rad'), 1, 120, 18), face=int(num(x.get('face'), 0, 2, 0)),
+                    z=num(x.get('z'), -1000, 1000, 0))
+        if sh == 'img':
+            im = x.get('img')
+            try: ok = isinstance(im, str) and not QImage.fromData(base64.b64decode(im)).isNull()
+            except ValueError: ok = False
+            if ok: part.update(img=im, sz=num(x.get('sz'), 1, 2000, 100), t=num(x.get('t'), -1, 2, 1.0), rot=num(x.get('rot'), -360, 360, 0),
+                               r0=num(x.get('r0'), -20, 20, 0.0), flip=bool(x.get('flip')))
+            else: part['sh'] = 'linha'
+        out.append(part)
+    return {'name': str(d.get('name') or 'Personagem')[:16], 'parts': out}
+
+
+def char_norm(c): return json.dumps(clean_char({'formato': 'mexe-personagem', 'name': c['name'], 'parts': c['parts']}), sort_keys=True)
+def char_json(c):
+    d = json.loads(char_norm(c)); d.update(formato='mexe-personagem', v=1); return json.dumps(d)
+
+
 def is_cu(k): return k[:1] == 'c' and k[1:].isdigit()
 def is_sk(k): return k in SK or is_cu(k)
 def bones_of(k):
@@ -357,7 +391,8 @@ class Main(QMainWindow):
 
     def build_menu(s):
         m = s.menuBar().addMenu('Arquivo')
-        for txt, fn in (('Novo', s.new_scene), ('Abrir projeto…', s.open_project), ('Salvar projeto…', s.save_project), ('Exportar vídeo MP4…', s.export_mp4)):
+        for txt, fn in (('Novo', s.new_scene), ('Abrir projeto…', s.open_project), ('Salvar projeto…', s.save_project), ('Exportar vídeo MP4…', s.export_mp4),
+                         ('Exportar personagem…', s.export_char), ('Importar personagem…', s.import_char)):
             a = QAction(txt, s); a.triggered.connect(lambda _=0, f=fn: f()); m.addAction(a)
 
     def rebuild_lib(s):
@@ -584,10 +619,20 @@ class Main(QMainWindow):
         if not path: return
         with open(path, encoding='utf-8') as f: d = json.load(f)
         s.stop()
-        for c in d.get('chars', []): CH.setdefault(c['id'], c)
+        idmap = {}
+        for c in d.get('chars', []):  # personagens do projeto: reaproveita iguais e renumera os que conflitam
+            try: cc = clean_char({'formato': 'mexe-personagem', 'name': c.get('name'), 'parts': c.get('parts')})
+            except ValueError: continue
+            same = next((i for i, v in CH.items() if char_norm(v) == json.dumps(cc, sort_keys=True)), None)
+            if same is None: same = max(CH, default=0) + 1; CH[same] = {'id': same, 'name': cc['name'], 'parts': cc['parts']}
+            idmap[c['id']] = same
+        for o in d['objs']:
+            if is_cu(o['k']): o['k'] = 'c%d' % idmap.get(int(o['k'][1:]), -1)
+        d['objs'] = [o for o in d['objs'] if not is_cu(o['k']) or int(o['k'][1:]) in CH]
         save_chars(); s.rebuild_lib()
         s.N, s.fps, s.bg, s.ch, s.uid, s.OB = d['N'], d['fps'], d['bg'], d['ch'], d['uid'], d['objs']
-        s.K = [{'t': k['t'], 'p': {int(i): q for i, q in k['p'].items()}} for k in d['keys']]
+        ids = {o['id'] for o in s.OB}
+        s.K = [{'t': k['t'], 'p': {int(i): q for i, q in k['p'].items() if int(i) in ids}} for k in d['keys']]
         s.snf.blockSignals(True); s.snf.setValue(s.N); s.snf.blockSignals(False); s.sfps.setValue(s.fps)
         s.sel = None; s.go(0)
 
@@ -613,6 +658,33 @@ class Main(QMainWindow):
         pr.stdin.close(); ok = pr.wait() == 0
         if not ok: QMessageBox.warning(s, 'Exportar', 'O conversor de vídeo falhou.')
         return ok
+
+    def export_char(s, cid=None, path=None):
+        if not CH: QMessageBox.information(s, 'Exportar personagem', 'Você ainda não criou nenhum personagem.'); return False
+        ob = s.ob_of(s.sel)
+        if cid is None and ob and is_cu(ob['k']): cid = int(ob['k'][1:])
+        if cid is None:
+            from PySide6.QtWidgets import QInputDialog
+            names = ['%s (%d)' % (CH[i]['name'], i) for i in sorted(CH)]
+            pick, ok = QInputDialog.getItem(s, 'Exportar personagem', 'Qual personagem?', names, 0, False)
+            if not ok: return False
+            cid = sorted(CH)[names.index(pick)]
+        c = CH[cid]
+        path = path or QFileDialog.getSaveFileName(s, 'Exportar personagem', c['name'] + '.mexepers', 'Personagem Mexe-Boneco (*.mexepers)')[0]
+        if not path: return False
+        with open(path, 'w', encoding='utf-8') as f: f.write(char_json(c))
+        return True
+
+    def import_char(s, path=None):
+        path = path or QFileDialog.getOpenFileName(s, 'Importar personagem', '', 'Personagem Mexe-Boneco (*.mexepers)')[0]
+        if not path: return None
+        try:
+            if os.path.getsize(path) > 60_000_000: raise ValueError('O arquivo é grande demais.')
+            with open(path, encoding='utf-8') as f: c = clean_char(json.load(f))
+        except (OSError, ValueError) as ex:
+            QMessageBox.warning(s, 'Importar personagem', 'Não foi possível importar:\n%s' % ex); return None
+        cid = max(CH, default=0) + 1; CH[cid] = {'id': cid, 'name': c['name'], 'parts': c['parts']}
+        save_chars(); s.rebuild_lib(); s.add_obj('c%d' % cid); return cid
 
     def open_editor(s, cid):
         from editor import CharEditor
