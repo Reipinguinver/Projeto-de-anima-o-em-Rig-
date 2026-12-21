@@ -1,7 +1,7 @@
 """Mexe-Boneco: editor de animação 2D com bonecos articulados (PySide6)."""
 import sys, os, json, math, base64, copy, time, subprocess
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
-from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction)
+from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
@@ -77,6 +77,42 @@ def fk(q, bones):
         x0, y0 = (0.0, 0.0) if par == 'r' else (P['x1'], P['y1'])
         o[n] = {'x0': x0, 'y0': y0, 'x1': x0 + math.sin(ab) * ln, 'y1': y0 + math.cos(ab) * ln, 'abs': ab}
     return o
+
+
+def chain_of(bones, bone, n):
+    """Osso arrastado e seus ancestrais (no máximo n ossos), do mais próximo da raiz ao arrastado."""
+    par = {b[0]: b[1] for b in bones}; chain, cur = [], bone
+    for _ in range(n):
+        chain.insert(0, cur)
+        if par[cur] == 'r': break
+        cur = par[cur]
+    return chain
+
+
+def solve_ik(q, bones, chain, tx, ty):
+    """Cinemática inversa (método FABRIK): move a ponta da cadeia até (tx, ty) em coordenadas locais.
+    A base da cadeia fica fixa, os comprimentos dos ossos são mantidos e o alvo é limitado ao alcance máximo."""
+    o = fk(q, bones); first = chain[0]; p0 = (o[first]['x0'], o[first]['y0'])
+    pts = [p0] + [(o[b]['x1'], o[b]['y1']) for b in chain]; n = len(chain)
+    L = [max(1e-6, math.hypot(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])) for i in range(n)]
+    def place(a, b, l):
+        dx, dy = b[0] - a[0], b[1] - a[1]; d = math.hypot(dx, dy) or 1e-9
+        return (a[0] + dx / d * l, a[1] + dy / d * l)
+    d = math.hypot(tx - p0[0], ty - p0[1])
+    if d >= sum(L):  # fora de alcance: estica a cadeia em direção ao alvo
+        ux, uy = (tx - p0[0]) / d, (ty - p0[1]) / d; acc = 0; pts = [p0]
+        for l in L: acc += l; pts.append((p0[0] + ux * acc, p0[1] + uy * acc))
+    else:
+        for _ in range(32):
+            pts[n] = (tx, ty)
+            for i in range(n - 1, -1, -1): pts[i] = place(pts[i + 1], pts[i], L[i])
+            pts[0] = p0
+            for i in range(1, n + 1): pts[i] = place(pts[i - 1], pts[i], L[i - 1])
+            if math.hypot(pts[n][0] - tx, pts[n][1] - ty) < 0.01: break
+    parent = next(b[1] for b in bones if b[0] == first); pa = o[parent]['abs']
+    for i, b in enumerate(chain):
+        ab = math.atan2(pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1])
+        q['a'][b] = ab - pa; pa = ab
 
 
 def W(q, x, y):
@@ -241,7 +277,7 @@ class Stage(QWidget):
     def mousePressEvent(s, e):
         if e.button() == Qt.MouseButton.LeftButton and not s.m.playing: s.drag = s.m.on_press(*s.pt(e)); s.update()
     def mouseMoveEvent(s, e):
-        if s.drag: s.m.on_move(s.drag, *s.pt(e)); s.update()
+        if s.drag: s.m.on_move(s.drag, *s.pt(e), bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)); s.update()
     def mouseReleaseEvent(s, e):
         if s.drag: s.drag = None; s.m.on_release()
         s.update()
@@ -277,7 +313,12 @@ class Main(QMainWindow):
         t = QLabel('<b>Objetos</b>'); sv.addWidget(t)
         b = QPushButton('🎨 Criar personagem'); b.setObjectName('key'); b.clicked.connect(lambda: s.open_editor(None)); sv.addWidget(b)
         s.snap = QCheckBox('Ímã: encaixar no ponto mais próximo'); s.snap.setChecked(True); sv.addWidget(s.snap)
-        sc = QScrollArea(); sc.setWidgetResizable(True); s.libw = QWidget(); s.lib = QGridLayout(s.libw); sc.setWidget(s.libw); sv.addWidget(sc, 1)
+        s.ik = QCheckBox('Cinemática inversa'); s.ik.setChecked(True)
+        s.ik.setToolTip('Ao arrastar a ponta de um membro, os ossos anteriores acompanham o movimento.'); sv.addWidget(s.ik)
+        rr = QHBoxLayout(); rr.addWidget(QLabel('Ossos afetados')); s.ik_n = QSpinBox(); s.ik_n.setRange(2, 5); s.ik_n.setValue(2)
+        rr.addWidget(s.ik_n); rr.addStretch(); sv.addLayout(rr)
+        hint = QLabel('Segure Shift ao arrastar para alternar entre cinemática inversa e girar só o osso.'); hint.setWordWrap(True); sv.addWidget(hint)
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); s.libw = QWidget(); s.lib = QGridLayout(s.libw); sc.setWidget(s.libw); sv.addWidget(sc, 1)
         s.selp = QFrame(); s.selp.setFrameShape(QFrame.Shape.StyledPanel); sl = QVBoxLayout(s.selp)
         s.sn = QLabel(); sl.addWidget(s.sn)
         s.sz = s.slider(40, 500, 100, s.on_size); s.rt = s.slider(-180, 180, 0, s.on_rot)
@@ -307,9 +348,9 @@ class Main(QMainWindow):
         for txt, key in (('Cor do fundo', 'bg'), ('Cor do boneco', 'ch')):
             bb = QPushButton(txt); bb.clicked.connect(lambda _=0, k=key: s.pick(k)); r2.addWidget(bb)
         r2.addStretch()
-        s.setStyleSheet("QPushButton{border:2px solid #14213d;border-radius:8px;padding:5px 10px;background:#fff;font-weight:600}"
+        s.setStyleSheet("QPushButton{border:2px solid #14213d;border-radius:8px;padding:5px 10px;background:#fff;color:#14213d;font-weight:600}"
                         "QPushButton:hover{background:#eef3f8}QPushButton#go{background:#ff5d3a;color:#fff;border-color:#ff5d3a}"
-                        "QPushButton#key{background:#ffb703;border-color:#ffb703}")
+                        "QPushButton#key{background:#ffb703;border-color:#ffb703;color:#14213d}")
 
     def slider(s, lo, hi, v, cb):
         w = QSlider(Qt.Orientation.Horizontal); w.setRange(lo, hi); w.setValue(v); w.valueChanged.connect(cb); return w
@@ -424,6 +465,8 @@ class Main(QMainWindow):
                 for n, *_ in bones_of(ob['k']):
                     x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
                 st(p, '#ffb703', INK, 2.5); circ(p, q['x'], q['y'], 9)
+            if drag and drag.get('tgt'):
+                p.setPen(QPen(QColor('#2a9d8f'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, *drag['tgt'], 13)
 
     # ---- mouse na cena ----
     def on_press(s, x, y):
@@ -442,13 +485,17 @@ class Main(QMainWindow):
                     hit = {'id': ob['id'], 'bone': None, 'off': (q['x'] - x, q['y'] - y)}; break
         s.sel = hit['id'] if hit else None; s.refresh(); return hit
 
-    def on_move(s, d, x, y):
+    def on_move(s, d, x, y, shift=False):
         ob = s.ob_of(d['id']); q = s.cur.get(d['id'])
         if not ob or not q: return
         if d['bone']:
             bs = bones_of(ob['k']); o = fk(q, bs); par = next(b[1] for b in bs if b[0] == d['bone'])
             c, sn = math.cos(q['r']), math.sin(q['r']); dx, dy = (x - q['x']) / q['s'], (y - q['y']) / q['s']
             lx, ly = dx * c + dy * sn, -dx * sn + dy * c; e = o[d['bone']]
+            if s.ik.isChecked() != shift:
+                ch = chain_of(bs, d['bone'], s.ik_n.value())
+                if len(ch) > 1: solve_ik(q, bs, ch, lx, ly); d['tgt'] = (x, y); return
+            d.pop('tgt', None)
             q['a'][d['bone']] = math.atan2(lx - e['x0'], ly - e['y0']) - o[par]['abs']
         else:
             q['x'], q['y'] = x + d['off'][0], y + d['off'][1]; s.snap_p(ob, q)
@@ -604,8 +651,23 @@ def smoke():
         return 1
 
 
+def apply_theme(app):
+    """Tema claro fixo: evita letras brancas em fundo branco quando o Windows está no modo escuro."""
+    app.setStyle('Fusion')
+    try: app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    except Exception: pass
+    pal = QPalette(); R = QPalette.ColorRole
+    for role, col in ((R.Window, '#eef3f8'), (R.WindowText, INK), (R.Base, '#ffffff'), (R.AlternateBase, '#eef3f8'),
+                      (R.Text, INK), (R.Button, '#ffffff'), (R.ButtonText, INK), (R.Highlight, '#ff5d3a'),
+                      (R.HighlightedText, '#ffffff'), (R.ToolTipBase, '#ffffff'), (R.ToolTipText, INK),
+                      (R.PlaceholderText, '#5c6b85'), (R.Link, '#2a6fdb'), (R.BrightText, '#ffffff')):
+        pal.setColor(role, QColor(col))
+    for role in (R.WindowText, R.Text, R.ButtonText): pal.setColor(QPalette.ColorGroup.Disabled, role, QColor('#9aa7bd'))
+    app.setPalette(pal)
+
+
 def main():
-    app = QApplication(sys.argv); app.setStyle('Fusion'); load_chars()
+    app = QApplication(sys.argv); apply_theme(app); load_chars()
     w = Main(); w.show()
     if os.environ.get('MB_SMOKE'):
         app.processEvents(); sys.exit(smoke())
