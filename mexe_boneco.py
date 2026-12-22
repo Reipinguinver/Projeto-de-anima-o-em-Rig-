@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox)
 
-VERSION = "1.9"
+VERSION = "2.0"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -325,10 +325,13 @@ class Stage(QWidget):
 
 
 class Track(QWidget):
-    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(26)
+    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(36)
     def pos(s, t): return 10 + t / max(1, s.m.N - 1) * (s.width() - 20)
     def paintEvent(s, e):
-        p = QPainter(s)
+        p = QPainter(s); ob = s.m.ob_of(s.m.sel)
+        if ob:  # barra verde: período em que o objeto selecionado existe
+            x0 = s.pos(ob.get('f0', 0)); x1 = s.pos(s.m.N - 1 if ob.get('f1') is None else ob['f1'])
+            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(42, 157, 143, 170)); p.drawRoundedRect(QRectF(x0 - 4, 27, x1 - x0 + 8, 7), 3, 3)
         for k in s.m.K:
             x = s.pos(k['t']); on = k['t'] == s.m.frame
             p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#ffb703')); p.drawRoundedRect(QRectF(x - 8, 2, 16, 22), 5, 5)
@@ -365,6 +368,10 @@ class Main(QMainWindow):
         s.sz = s.slider(40, 500, 100, s.on_size); s.rt = s.slider(-180, 180, 0, s.on_rot)
         sl.addWidget(QLabel('Tamanho')); sl.addWidget(s.sz); sl.addWidget(QLabel('Giro')); sl.addWidget(s.rt)
         s.tx = QLineEdit(); s.tx.setMaxLength(24); s.tx.textChanged.connect(s.on_text); sl.addWidget(s.tx)
+        sl.addWidget(QLabel('Aparece no quadro')); s.sp0 = QSpinBox(); s.sp0.setRange(1, 240); s.sp0.valueChanged.connect(s.on_life); sl.addWidget(s.sp0)
+        sl.addWidget(QLabel('Visível até o quadro')); s.sp1 = QSpinBox(); s.sp1.setRange(0, 240); s.sp1.setSpecialValueText('até o fim'); s.sp1.valueChanged.connect(s.on_life); sl.addWidget(s.sp1)
+        for txt, st_ in (('Aparecer a partir daqui', True), ('Sumir a partir daqui', False)):
+            bt = QPushButton(txt); bt.clicked.connect(lambda _=0, v=st_: s.life_here(v)); sl.addWidget(bt)
         s.bed = QPushButton('✎ Editar personagem'); s.bed.clicked.connect(s.edit_sel); sl.addWidget(s.bed)
         d = QPushButton('Remover da cena'); d.clicked.connect(s.del_sel); sl.addWidget(d)
         sv.addWidget(s.selp); h.addWidget(side)
@@ -421,24 +428,30 @@ class Main(QMainWindow):
             if ob['id'] not in p: p[ob['id']] = copy.deepcopy(ob['b'])
         return p
 
+    def vis(s, ob, f=None):
+        """O objeto existe neste quadro? (do quadro em que foi adicionado até o quadro em que some)"""
+        f = s.frame if f is None else f
+        return ob.get('f0', 0) <= f and (ob.get('f1') is None or f <= ob['f1'])
+
     def pose_at(s, f):
-        K = s.K
-        if not K: return s.fix({})
-        a = b = None
-        for k in K:
-            if k['t'] <= f: a = k
-            if k['t'] >= f and b is None: b = k
-        if a is None: return s.fix(copy.deepcopy(b['p']))
-        if b is None or a is b: return s.fix(copy.deepcopy(a['p']))
-        u = EASE[s.ease.currentData()]((f - a['t']) / (b['t'] - a['t'])); r = copy.deepcopy(a['p'])
-        for i, Z in b['p'].items():
-            A = a['p'].get(i)
-            if not A: continue
-            n = {'x': A['x'] + (Z['x'] - A['x']) * u, 'y': A['y'] + (Z['y'] - A['y']) * u, 's': A['s'] + (Z['s'] - A['s']) * u,
-                 'r': A['r'] + da(A['r'], Z['r']) * u}
-            if 'a' in A and 'a' in Z: n['a'] = {k: A['a'][k] + da(A['a'][k], Z['a'].get(k, A['a'][k])) * u for k in A['a']}
-            r[i] = n
-        return s.fix(r)
+        r = {}; ease = EASE[s.ease.currentData()]
+        for ob in s.OB:
+            i = ob['id']; f0 = ob.get('f0', 0)
+            ks = [k for k in s.K if i in k['p'] and k['t'] >= f0]  # quadros-chave anteriores ao surgimento não valem
+            if not ks or ks[0]['t'] > f0: ks.insert(0, {'t': f0, 'p': {i: ob['b']}})  # posição em que o objeto foi colocado
+            a = b = None
+            for k in ks:
+                if k['t'] <= f: a = k
+                if k['t'] >= f and b is None: b = k
+            if a is None: r[i] = copy.deepcopy(b['p'][i])
+            elif b is None or a is b: r[i] = copy.deepcopy(a['p'][i])
+            else:
+                A, Z = a['p'][i], b['p'][i]; u = ease((f - a['t']) / (b['t'] - a['t']))
+                n = {'x': A['x'] + (Z['x'] - A['x']) * u, 'y': A['y'] + (Z['y'] - A['y']) * u, 's': A['s'] + (Z['s'] - A['s']) * u,
+                     'r': A['r'] + da(A['r'], Z['r']) * u}
+                if 'a' in A and 'a' in Z: n['a'] = {k: A['a'][k] + da(A['a'][k], Z['a'].get(k, A['a'][k])) * u for k in A['a']}
+                r[i] = n
+        return r
 
     def set_key(s, t, p):
         e = {'t': t, 'p': copy.deepcopy(s.fix(p))}
@@ -457,6 +470,7 @@ class Main(QMainWindow):
         if ob:
             q = s.cur.get(ob['id'], ob['b']); s.sn.setText('<b>%s</b>' % kind_name(ob['k']))
             s.sz.setValue(round(q['s'] * 100)); s.rt.setValue(round(rd(q['r'])))
+            s.sp0.setMaximum(s.N); s.sp1.setMaximum(s.N); s.sp0.setValue(ob.get('f0', 0) + 1); s.sp1.setValue(0 if ob.get('f1') is None else ob['f1'] + 1)
             s.tx.setVisible(ob['k'] == 'balao'); s.tx.setText(ob.get('t', '')); s.bed.setVisible(is_cu(ob['k']))
         s.busy = False; s.track.update(); s.stage.update()
 
@@ -469,10 +483,9 @@ class Main(QMainWindow):
     def add_obj(s, k):
         s.stop(); n = len(s.OB); b = {'x': 120 + (n * 80) % 400, 'y': PROP_Y.get(k, 350 - kind_h(k)), 's': 1.0, 'r': 0.0}
         if is_sk(k): b['a'] = def_a(k)
-        ob = {'id': s.uid, 'k': k, 't': 'Oi!', 'b': b}; s.uid += 1
+        ob = {'id': s.uid, 'k': k, 't': 'Oi!', 'b': b, 'f0': s.frame, 'f1': None}; s.uid += 1
         if k == 'boneco' and not n: b['x'] = 320
         s.snap_p(ob, b); s.OB.append(ob)
-        for kk in s.K: s.fix(kk['p'])
         s.fix(s.cur); s.sel = ob['id']; s.refresh()
 
     def snap_p(s, ob, q):
@@ -484,7 +497,8 @@ class Main(QMainWindow):
         q['y'] = max(0, min(400, y))
 
     # ---- desenho da cena ----
-    def paint_scene(s, p, cur, handles, sel, drag):
+    def paint_scene(s, p, cur, handles, sel, drag, frame=None):
+        fr = s.frame if frame is None else frame
         p.fillRect(QRectF(0, 0, 640, 400), QColor(s.bg)); p.setPen(QPen(QColor(120, 140, 170, 46), 1))
         for i in range(0, 641, 40): p.drawLine(i, 0, i, 400)
         for j in range(0, 401, 40): p.drawLine(0, j, 640, j)
@@ -495,14 +509,14 @@ class Main(QMainWindow):
         p.setPen(QPen(QColor('#2a9d8f'), 4)); p.drawLine(0, 350, 640, 350)
         for bk in (True, False):
             for ob in s.OB:
-                if (ob['k'] in BK) != bk or ob['id'] not in cur: continue
+                if (ob['k'] in BK) != bk or ob['id'] not in cur or not s.vis(ob, fr): continue
                 q = cur[ob['id']]; p.save(); p.translate(q['x'], q['y']); p.rotate(rd(q['r'])); p.scale(q['s'], q['s'])
                 st(p); draw_kind(p, s, ob, q); p.restore()
                 if handles and sel == ob['id']:
                     p.setPen(QPen(QColor('#ff5d3a'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, q['x'], q['y'], 32 * q['s'] + 4)
         if handles:
             for ob in s.OB:
-                if not is_sk(ob['k']) or ob['id'] not in cur: continue
+                if not is_sk(ob['k']) or ob['id'] not in cur or not s.vis(ob, fr): continue
                 q = cur[ob['id']]; o = fk(q, bones_of(ob['k']))
                 for b in bones_of(ob['k']):
                     if len(b) > 4 and b[4]: continue  # partes intocáveis não mostram a bolinha
@@ -524,7 +538,7 @@ class Main(QMainWindow):
         """Articulação mais próxima do mouse (a do objeto selecionado tem pequena preferência)."""
         best, bd = None, r
         for ob in s.OB:
-            if not is_sk(ob['k']) or ob['id'] not in s.cur: continue
+            if not is_sk(ob['k']) or ob['id'] not in s.cur or not s.vis(ob): continue
             q = s.cur[ob['id']]; bs = bones_of(ob['k']); o = fk(q, bs)
             for b in bs:
                 if len(b) > 4 and b[4]: continue  # intocável: não pode ser pega
@@ -543,7 +557,7 @@ class Main(QMainWindow):
         if not hit:
             for ob in reversed(s.OB):
                 q = s.cur.get(ob['id'])
-                if q and math.hypot(x - q['x'], y - q['y']) < (20 if is_sk(ob['k']) else 30) * max(.7, q['s']):
+                if q and s.vis(ob) and math.hypot(x - q['x'], y - q['y']) < (20 if is_sk(ob['k']) else 30) * max(.7, q['s']):
                     hit = {'id': ob['id'], 'bone': None, 'off': (q['x'] - x, q['y'] - y)}; break
         s.sel = hit['id'] if hit else None; s.hover = hit if hit and hit['bone'] else None; s.refresh(); return hit
 
@@ -574,6 +588,22 @@ class Main(QMainWindow):
     def on_text(s, t):
         ob = s.ob_of(s.sel)
         if ob and not s.busy: ob['t'] = t; s.stage.update()
+    def on_life(s, _=None):
+        ob = s.ob_of(s.sel)
+        if not ob or s.busy: return
+        f0 = s.sp0.value() - 1; v = s.sp1.value(); f1 = None if v == 0 else max(v - 1, f0)
+        ob['f0'], ob['f1'] = f0, f1; s.go(s.frame)
+
+    def life_here(s, start):
+        ob = s.ob_of(s.sel)
+        if not ob: return
+        if start:
+            ob['f0'] = s.frame
+            if ob.get('f1') is not None and ob['f1'] < s.frame: ob['f1'] = None
+        elif s.frame - 1 < ob.get('f0', 0): s.del_sel(); return   # nunca chegaria a aparecer
+        else: ob['f1'] = s.frame - 1
+        s.go(s.frame)
+
     def del_sel(s):
         i = s.sel
         if i is None: return
@@ -681,7 +711,7 @@ class Main(QMainWindow):
         for f in range(s.N):
             im = QImage(Wd, Ht, QImage.Format.Format_RGBA8888_Premultiplied); p = QPainter(im)
             p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform); p.scale(Wd / 640, Wd / 640)
-            s.paint_scene(p, s.pose_at(f), False, None, None); p.end(); pr.stdin.write(bytes(im.constBits()))
+            s.paint_scene(p, s.pose_at(f), False, None, None, f); p.end(); pr.stdin.write(bytes(im.constBits()))
         pr.stdin.close(); ok = pr.wait() == 0
         if not ok: QMessageBox.warning(s, 'Exportar', 'O conversor de vídeo falhou.')
         return ok
