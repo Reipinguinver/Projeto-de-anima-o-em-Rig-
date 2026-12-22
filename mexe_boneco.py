@@ -4,9 +4,9 @@ from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
 from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
-    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
+    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox)
 
-VERSION = "1.8"
+VERSION = "1.9"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -73,13 +73,13 @@ def clean_char(d):
         sh = x.get('sh') if x.get('sh') in SHAPES else 'linha'
         part = dict(id=i, n=str(x.get('n', i))[:20], p=p, len=num(x.get('len'), 1, 2000, 40), ang=num(x.get('ang'), -20, 20, 0.0),
                     w=num(x.get('w'), 1, 80, 9), c=c, sh=sh, rad=num(x.get('rad'), 1, 120, 18), face=int(num(x.get('face'), 0, 2, 0)),
-                    z=num(x.get('z'), -1000, 1000, 0))
+                    z=num(x.get('z'), -1000, 1000, 0), lock=bool(x.get('lock')))
         if sh == 'img':
             im = x.get('img')
             try: ok = isinstance(im, str) and not QImage.fromData(base64.b64decode(im)).isNull()
             except ValueError: ok = False
             if ok: part.update(img=im, sz=num(x.get('sz'), 1, 2000, 100), t=num(x.get('t'), -1, 2, 1.0), rot=num(x.get('rot'), -360, 360, 0),
-                               r0=num(x.get('r0'), -20, 20, 0.0), flip=bool(x.get('flip')))
+                               r0=num(x.get('r0'), -20, 20, 0.0), flip=bool(x.get('flip')), ox=num(x.get('ox'), -2000, 2000, 0.0), oy=num(x.get('oy'), -2000, 2000, 0.0))
             else: part['sh'] = 'linha'
         out.append(part)
     return {'name': str(d.get('name') or 'Personagem')[:16], 'parts': out}
@@ -94,7 +94,7 @@ def is_cu(k): return k[:1] == 'c' and k[1:].isdigit()
 def is_sk(k): return k in SK or is_cu(k)
 def bones_of(k):
     if k in SK: return SK[k]
-    return [(x['id'], x['p'], x['len'], x['ang']) for x in CH[int(k[1:])]['parts']]
+    return [(x['id'], x['p'], x['len'], x['ang'], bool(x.get('lock'))) for x in CH[int(k[1:])]['parts']]
 def def_a(k): return {b[0]: b[3] for b in bones_of(k)}
 def kind_name(k): return PROPS[k][0] if k in PROPS else ('Boneco' if k == 'boneco' else 'Gato' if k == 'gato' else CH[int(k[1:])]['name'])
 def kind_h(k):
@@ -106,9 +106,10 @@ def da(x, y): return (y - x + PI) % (2 * PI) - PI
 
 def fk(q, bones):
     o = {'r': {'abs': 0.0, 'x1': 0.0, 'y1': 0.0}}
-    for n, par, ln, _ in bones:
+    for b in bones:
+        n, par, ln, a0 = b[:4]; lock = len(b) > 4 and b[4]   # parte intocável: sempre na posição de repouso
         P = o[par]
-        ab = P['abs'] + q['a'].get(n, 0)
+        ab = P['abs'] + (a0 if lock else q['a'].get(n, a0))
         x0, y0 = (0.0, 0.0) if par == 'r' else (P['x1'], P['y1'])
         o[n] = {'x0': x0, 'y0': y0, 'x1': x0 + math.sin(ab) * ln, 'y1': y0 + math.cos(ab) * ln, 'abs': ab}
     return o
@@ -116,10 +117,10 @@ def fk(q, bones):
 
 def chain_of(bones, bone, n):
     """Osso arrastado e seus ancestrais (no máximo n ossos), do mais próximo da raiz ao arrastado."""
-    par = {b[0]: b[1] for b in bones}; chain, cur = [], bone
+    par = {b[0]: b[1] for b in bones}; lock = {b[0]: len(b) > 4 and b[4] for b in bones}; chain, cur = [], bone
     for _ in range(n):
         chain.insert(0, cur)
-        if par[cur] == 'r': break
+        if par[cur] == 'r' or lock.get(par[cur]): break  # a cadeia para numa parte intocável
         cur = par[cur]
     return chain
 
@@ -192,7 +193,7 @@ def rect(p, x, y, w, h): p.drawRect(QRectF(x, y, w, h))
 
 
 def draw_parts(p, parts, q):
-    o = fk(q, [(x['id'], x['p'], x['len'], x['ang']) for x in parts])
+    o = fk(q, [(x['id'], x['p'], x['len'], x['ang'], bool(x.get('lock'))) for x in parts])
     for x in sorted(parts, key=lambda z: z['z']):
         e = o[x['id']]; sh = x['sh']
         if sh == 'nenhum': continue  # osso invisível (só articulação)
@@ -202,7 +203,8 @@ def draw_parts(p, parts, q):
             if im.isNull(): continue
             t = x.get('t', 1.0)
             k = x['sz'] / max(im.width(), im.height())
-            p.save(); p.translate(e['x0'] + (e['x1'] - e['x0']) * t, e['y0'] + (e['y1'] - e['y0']) * t)
+            ox, oy = x.get('ox', 0), x.get('oy', 0); ca, sa = math.cos(e['abs']), math.sin(e['abs'])  # deslocamento nos eixos da parte
+            p.save(); p.translate(e['x0'] + (e['x1'] - e['x0']) * t + ox * ca + oy * sa, e['y0'] + (e['y1'] - e['y0']) * t - ox * sa + oy * ca)
             p.rotate(-rd(e['abs'] - x.get('r0', 0)) + x.get('rot', 0))
             if x.get('flip'): p.scale(-1, 1)
             tr = p.worldTransform(); tw = im.width() * k * math.hypot(tr.m11(), tr.m12())
@@ -502,8 +504,9 @@ class Main(QMainWindow):
             for ob in s.OB:
                 if not is_sk(ob['k']) or ob['id'] not in cur: continue
                 q = cur[ob['id']]; o = fk(q, bones_of(ob['k']))
-                for n, *_ in bones_of(ob['k']):
-                    x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
+                for b in bones_of(ob['k']):
+                    if len(b) > 4 and b[4]: continue  # partes intocáveis não mostram a bolinha
+                    n = b[0]; x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
                 st(p, '#ffb703', INK, 2.5); circ(p, q['x'], q['y'], 9)
             hv = drag if drag and drag.get('bone') else s.hover
             ob = s.ob_of(hv['id']) if hv else None
@@ -523,8 +526,9 @@ class Main(QMainWindow):
         for ob in s.OB:
             if not is_sk(ob['k']) or ob['id'] not in s.cur: continue
             q = s.cur[ob['id']]; bs = bones_of(ob['k']); o = fk(q, bs)
-            for n, *_ in bs:
-                wx, wy = W(q, o[n]['x1'], o[n]['y1']); d = math.hypot(x - wx, y - wy) - (4 if ob['id'] == s.sel else 0)
+            for b in bs:
+                if len(b) > 4 and b[4]: continue  # intocável: não pode ser pega
+                n = b[0]; wx, wy = W(q, o[n]['x1'], o[n]['y1']); d = math.hypot(x - wx, y - wy) - (4 if ob['id'] == s.sel else 0)
                 if d <= bd: bd, best = d, {'id': ob['id'], 'bone': n}
         return best
 
@@ -775,7 +779,7 @@ class EdCanvas(QWidget):
         o = fk(q, ed.bones())
         for x_ in ed.parts:
             wx, wy = W(q, o[x_['id']]['x1'], o[x_['id']]['y1']); on = x_['id'] == ed.ksel
-            st(p, '#ffb703' if on else '#ff5d3a', INK if on else '#ffffff', 2.5); circ(p, wx, wy, 9 if on else 7)
+            st(p, '#ffb703' if on else ('#8d99ae' if x_.get('lock') else '#ff5d3a'), INK if on else '#ffffff', 2.5); circ(p, wx, wy, 9 if on else 7)
         st(p, INK, None); circ(p, ed.kx, ed.ky, 6)
         hv = s.mode if s.mode not in (None, 'pan') else s.hover
         part = ed.part(hv) if hv else None
@@ -864,7 +868,8 @@ class CharEditor(QDialog):
         zr.addStretch()
         hint = QLabel('Arraste uma bolinha para mover a parte. Com Shift, só aquela parte se move e as ligadas a ela ficam no lugar.\n'
                       'Arraste o fundo (ou use o botão direito) para mover a câmera. A roda do mouse dá zoom.'); hint.setWordWrap(True); left.addWidget(hint)
-        r = QVBoxLayout(); h.addLayout(r)
+        rw = QWidget(); r = QVBoxLayout(rw); sa = QScrollArea(); sa.setWidgetResizable(True); sa.setWidget(rw); sa.setFrameShape(QFrame.Shape.NoFrame)
+        sa.setMinimumWidth(400); ro = QVBoxLayout(); ro.addWidget(sa, 1); h.addLayout(ro)
         s.ename = QLineEdit(name); s.ename.setMaxLength(16); r.addLayout(s.row('Nome', s.ename))
         if s.new:
             s.etpl = QComboBox(); [s.etpl.addItem(a, b) for a, b in (('Humanoide', 'hum'), ('Quadrúpede', 'quad'), ('Só um osso', 'vazio'))]
@@ -876,19 +881,28 @@ class CharEditor(QDialog):
         s.pp = QWidget(); pv = QVBoxLayout(s.pp); pv.setContentsMargins(0, 0, 0, 0); r.addWidget(s.pp)
         s.fn = QLineEdit(); s.fn.setMaxLength(20); s.fn.textEdited.connect(lambda t: s.setp('n', t, True)); pv.addLayout(s.row('Nome da parte', s.fn))
         s.fpar = QComboBox(); s.fpar.activated.connect(lambda _: s.reparent(s.fpar.currentData())); pv.addLayout(s.row('Preso ao osso', s.fpar))
+        s.flock = QComboBox(); s.flock.addItem('Normal: pode ser movida na animação', False); s.flock.addItem('Intocável: travada na animação', True)
+        s.flock.activated.connect(lambda _: s.setp('lock', s.flock.currentData(), True)); pv.addLayout(s.row('Na animação', s.flock))
         s.fsh = QComboBox(); [s.fsh.addItem(a, b) for a, b in (('Linha', 'linha'), ('Oval', 'oval'), ('Retângulo', 'rect'), ('Círculo', 'circulo'), ('Imagem', 'img'), ('Invisível', 'nenhum'))]
         s.fsh.activated.connect(lambda _: s.setp('sh', s.fsh.currentData())); pv.addLayout(s.row('Forma', s.fsh))
+        s.spx, s.spy, s.sox, s.soy = QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox(), QDoubleSpinBox()
+        for w_ in (s.spx, s.spy, s.sox, s.soy): w_.setRange(-2000, 2000); w_.setDecimals(1); w_.setSingleStep(1)
+        s.spx.valueChanged.connect(lambda v: s.on_xy('x', v)); s.spy.valueChanged.connect(lambda v: s.on_xy('y', v))
+        s.sox.valueChanged.connect(lambda v: s.on_off('ox', v)); s.soy.valueChanged.connect(lambda v: s.on_off('oy', v))
+        s.spx.setToolTip('Para o lado, no eixo do osso ao qual a parte está presa'); s.spy.setToolTip('Ao longo do osso ao qual a parte está presa (para frente)')
+        pv.addLayout(s.row('Posição X', s.spx)); pv.addLayout(s.row('Posição Y', s.spy))
         s.sl = {}
         for key, lab, lo, hi in (('len', 'Comprimento', 6, 400), ('w', 'Espessura', 2, 40), ('rad', 'Raio', 5, 40), ('sz', 'Tamanho da imagem', 16, 300), ('t', 'Posição na parte', 0, 100), ('rot', 'Giro da imagem', -180, 180)):
             w = QSlider(Qt.Orientation.Horizontal); w.setRange(lo, hi); w.valueChanged.connect(lambda v, k=key: s.on_slider(k, v))
             s.sl[key] = (s.row(lab, w, True), w); pv.addWidget(s.sl[key][0])
+        s.rox = s.row('Deslocar imagem X', s.sox, True); s.roy = s.row('Deslocar imagem Y', s.soy, True); pv.addWidget(s.rox); pv.addWidget(s.roy)
         s.fface = QComboBox(); [s.fface.addItem(a, b) for a, b in (('Nenhum', 0), ('De frente', 1), ('De lado', 2))]
         s.fface.activated.connect(lambda _: s.setp('face', s.fface.currentData())); s.rface = s.row('Rosto', s.fface, True); pv.addWidget(s.rface)
         s.bcol = QPushButton('Cor da parte'); s.bcol.clicked.connect(s.pick_col); s.rcol = s.wrap(s.bcol); pv.addWidget(s.rcol)
         s.rimg = s.wrap(*s.mk_btns((('Editar desenho', s.edit_draw), ('Tirar fundo branco', s.rm_white)))); pv.addWidget(s.rimg)
         pv.addLayout(s.btns((('Para frente', lambda: s.zorder(1)), ('Para trás', lambda: s.zorder(-1)))))
         r.addStretch()
-        bb = QHBoxLayout(); r.addLayout(bb)
+        bb = QHBoxLayout(); ro.addLayout(bb)
         sv = QPushButton('Salvar'); sv.setObjectName('go'); sv.clicked.connect(s.save); bb.addWidget(sv)
         ca = QPushButton('Cancelar'); ca.clicked.connect(s.reject); bb.addWidget(ca)
         if not s.new: s.bdel = QPushButton('Excluir'); s.bdel.clicked.connect(s.delete); bb.addWidget(s.bdel)
@@ -933,14 +947,15 @@ class CharEditor(QDialog):
         return d
     def fill_list(s):
         s.busy = True; s.pl.clear()
-        for x in s.parts: s.pl.addItem('    ' * s.depth(x) + (x.get('n') or x['id']))
+        for x in s.parts: s.pl.addItem('    ' * s.depth(x) + ('🔒 ' if x.get('lock') else '') + (x.get('n') or x['id']))
         s.pl.setCurrentRow(next((i for i, x in enumerate(s.parts) if x['id'] == s.ksel), 0)); s.busy = False
     def select(s, i): s.ksel = i; s.fill_list(); s.load_props(); s.cv.update()
     def on_row(s, r):
         if not s.busy and 0 <= r < len(s.parts): s.ksel = s.parts[r]['id']; s.load_props(); s.cv.update()
     def sync_len(s):
         p = s.part(s.ksel)
-        if p: s.sl['len'][1].blockSignals(True); s.sl['len'][1].setValue(p['len']); s.sl['len'][1].blockSignals(False)
+        if p:
+            s.busy = True; s.sl['len'][1].setValue(round(p['len'])); s.spx.setValue(p['len'] * math.sin(p['ang'])); s.spy.setValue(p['len'] * math.cos(p['ang'])); s.busy = False
     def load_props(s):
         p = s.part(s.ksel); s.pp.setVisible(bool(p))
         if not p: return
@@ -953,7 +968,9 @@ class CharEditor(QDialog):
         s.fface.setCurrentIndex(s.fface.findData(int(p.get('face', 0)))); img = p['sh'] == 'img'; c = p['sh'] == 'circulo'
         for k in ('sz', 't', 'rot'): s.sl[k][0].setVisible(img)
         s.sl['w'][0].setVisible(not img); s.sl['rad'][0].setVisible(c); s.rface.setVisible(c); s.rcol.setVisible(not img); s.rimg.setVisible(img)
-        s.bcol.setStyleSheet('background:%s' % p['c']); s.busy = False
+        s.bcol.setStyleSheet('background:%s' % p['c']); s.flock.setCurrentIndex(1 if p.get('lock') else 0)
+        s.spx.setValue(p['len'] * math.sin(p['ang'])); s.spy.setValue(p['len'] * math.cos(p['ang']))
+        s.sox.setValue(p.get('ox', 0)); s.soy.setValue(p.get('oy', 0)); s.rox.setVisible(img); s.roy.setVisible(img); s.busy = False
     def setp(s, k, v, lst=False):
         p = s.part(s.ksel)
         if p and not s.busy: p[k] = v; s.cv.update(); (s.fill_list() if lst else s.load_props())
@@ -963,6 +980,19 @@ class CharEditor(QDialog):
         if k == 't': p['t'] = v / 100
         else: p[k] = v
         s.cv.update()
+    def on_xy(s, ax, v):
+        """Posição da parte nos eixos do osso pai: X para o lado, Y ao longo do osso."""
+        p = s.part(s.ksel)
+        if not p or s.busy: return
+        x, y = p['len'] * math.sin(p['ang']), p['len'] * math.cos(p['ang'])
+        if ax == 'x': x = v
+        else: y = v
+        ln = math.hypot(x, y)
+        if ln < 1: return
+        p['len'], p['ang'] = ln, math.atan2(x, y); s.busy = True; s.sl['len'][1].setValue(round(ln)); s.busy = False; s.cv.update()
+    def on_off(s, k, v):
+        p = s.part(s.ksel)
+        if p and not s.busy: p[k] = v; s.cv.update()
     def pick_col(s):
         p = s.part(s.ksel); c = QColorDialog.getColor(QColor(p['c']), s)
         if c.isValid(): p['c'] = c.name(); s.load_props(); s.cv.update()
@@ -1037,7 +1067,7 @@ class CharEditor(QDialog):
                 c = copy.deepcopy(x); c['id'] = s.nid(add); nm[x['id']] = c['id']
                 c['p'] = p['p'] if x['id'] == p['id'] else nm[x['p']]
                 c['ang'] = -x['ang'] - 2 * pa if x['id'] == p['id'] else -x['ang']; c['n'] = (x.get('n') or x['id']) + ' (espelho)'
-                if x['sh'] == 'img': c['flip'] = not x.get('flip'); c['r0'] = -x.get('r0', 0); c['rot'] = -x.get('rot', 0)
+                if x['sh'] == 'img': c['flip'] = not x.get('flip'); c['r0'] = -x.get('r0', 0); c['rot'] = -x.get('rot', 0); c['ox'] = -x.get('ox', 0)
                 add.append(c)
         s.parts += add; s.select(nm[p['id']])
     def zorder(s, d):
