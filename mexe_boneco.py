@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
 
-VERSION = "1.6"
+VERSION = "1.7"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -56,7 +56,7 @@ def load_chars():
         pass
 
 
-SHAPES = {'linha', 'oval', 'rect', 'circulo', 'img'}
+SHAPES = {'linha', 'oval', 'rect', 'circulo', 'img', 'nenhum'}
 def clean_char(d):
     """Valida e limpa um personagem vindo de arquivo (de um amigo, por exemplo)."""
     if not isinstance(d, dict) or d.get('formato') != 'mexe-personagem': raise ValueError('Este arquivo não é um personagem do Mexe-Boneco.')
@@ -195,6 +195,7 @@ def draw_parts(p, parts, q):
     o = fk(q, [(x['id'], x['p'], x['len'], x['ang']) for x in parts])
     for x in sorted(parts, key=lambda z: z['z']):
         e = o[x['id']]; sh = x['sh']
+        if sh == 'nenhum': continue  # osso invisível (só articulação)
         if sh == 'img':
             if not x.get('img'): continue
             im = qimg(x['img'])
@@ -833,7 +834,7 @@ class CharEditor(QDialog):
         s.pp = QWidget(); pv = QVBoxLayout(s.pp); pv.setContentsMargins(0, 0, 0, 0); r.addWidget(s.pp)
         s.fn = QLineEdit(); s.fn.setMaxLength(20); s.fn.textEdited.connect(lambda t: s.setp('n', t, True)); pv.addLayout(s.row('Nome da parte', s.fn))
         s.fpar = QComboBox(); s.fpar.activated.connect(lambda _: s.reparent(s.fpar.currentData())); pv.addLayout(s.row('Preso ao osso', s.fpar))
-        s.fsh = QComboBox(); [s.fsh.addItem(a, b) for a, b in (('Linha', 'linha'), ('Oval', 'oval'), ('Retângulo', 'rect'), ('Círculo', 'circulo'), ('Imagem', 'img'))]
+        s.fsh = QComboBox(); [s.fsh.addItem(a, b) for a, b in (('Linha', 'linha'), ('Oval', 'oval'), ('Retângulo', 'rect'), ('Círculo', 'circulo'), ('Imagem', 'img'), ('Invisível', 'nenhum'))]
         s.fsh.activated.connect(lambda _: s.setp('sh', s.fsh.currentData())); pv.addLayout(s.row('Forma', s.fsh))
         s.sl = {}
         for key, lab, lo, hi in (('len', 'Comprimento', 6, 140), ('w', 'Espessura', 2, 40), ('rad', 'Raio', 5, 40), ('sz', 'Tamanho da imagem', 16, 300), ('t', 'Posição na parte', 0, 100), ('rot', 'Giro da imagem', -180, 180)):
