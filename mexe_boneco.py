@@ -1,12 +1,12 @@
 """Mexe-Boneco: editor de animação 2D com bonecos articulados (PySide6)."""
 import sys, os, json, math, base64, copy, time, subprocess
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
-from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette)
+from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
 
-VERSION = "1.7"
+VERSION = "1.8"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -71,7 +71,7 @@ def clean_char(d):
         if not i or i == 'r' or i in seen or (p != 'r' and p not in seen): raise ValueError('A estrutura de ossos do personagem é inválida.')
         seen.add(i); c = str(x.get('c', '#2a9d8f')); c = c if QColor(c).isValid() else '#2a9d8f'
         sh = x.get('sh') if x.get('sh') in SHAPES else 'linha'
-        part = dict(id=i, n=str(x.get('n', i))[:20], p=p, len=num(x.get('len'), 1, 300, 40), ang=num(x.get('ang'), -20, 20, 0.0),
+        part = dict(id=i, n=str(x.get('n', i))[:20], p=p, len=num(x.get('len'), 1, 2000, 40), ang=num(x.get('ang'), -20, 20, 0.0),
                     w=num(x.get('w'), 1, 80, 9), c=c, sh=sh, rad=num(x.get('rad'), 1, 120, 18), face=int(num(x.get('face'), 0, 2, 0)),
                     z=num(x.get('z'), -1000, 1000, 0))
         if sh == 'img':
@@ -301,7 +301,7 @@ def draw_kind(p, app, ob, q):
 class Stage(QWidget):
     def __init__(s, m):
         super().__init__(); s.m = m; s.setMinimumSize(640, 400); s.drag = None
-        s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); s.setMouseTracking(True)
     def geo(s):
         sc = min(s.width() / 640, s.height() / 400); return sc, (s.width() - 640 * sc) / 2, (s.height() - 400 * sc) / 2
     def pt(s, e):
@@ -314,6 +314,9 @@ class Stage(QWidget):
         if e.button() == Qt.MouseButton.LeftButton and not s.m.playing: s.drag = s.m.on_press(*s.pt(e)); s.update()
     def mouseMoveEvent(s, e):
         if s.drag: s.m.on_move(s.drag, *s.pt(e), bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)); s.update()
+        elif not s.m.playing:
+            h = s.m.nearest_handle(*s.pt(e))
+            if h != s.m.hover: s.m.hover = h; s.update()
     def mouseReleaseEvent(s, e):
         if s.drag: s.drag = None; s.m.on_release()
         s.update()
@@ -338,7 +341,7 @@ class Main(QMainWindow):
         super().__init__(); s.setWindowTitle('Mexe-Boneco %s' % VERSION); s.resize(1180, 760)
         s.OB, s.uid, s.sel, s.K, s.cur = [], 1, None, [], {}
         s.N, s.fps, s.frame, s.playing, s.t0 = 48, 12, 0, False, 0.0
-        s.bg, s.ch, s.busy = '#ffffff', '#14213d', False
+        s.bg, s.ch, s.busy, s.hover = '#ffffff', '#14213d', False, None
         s.build_ui(); s.build_menu(); s.rebuild_lib()
         s.timer = QTimer(s); s.timer.timeout.connect(s.tick); s.new_scene()
 
@@ -502,25 +505,43 @@ class Main(QMainWindow):
                 for n, *_ in bones_of(ob['k']):
                     x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
                 st(p, '#ffb703', INK, 2.5); circ(p, q['x'], q['y'], 9)
+            hv = drag if drag and drag.get('bone') else s.hover
+            ob = s.ob_of(hv['id']) if hv else None
+            if ob and ob['id'] in cur and hv.get('bone'):
+                q = cur[ob['id']]; o = fk(q, bones_of(ob['k'])); x, y = W(q, o[hv['bone']]['x1'], o[hv['bone']]['y1'])
+                st(p, None, '#ffffff', 4); circ(p, x, y, 12); st(p, None, INK, 2); circ(p, x, y, 12)
+                f = QFont(); f.setPixelSize(12); f.setBold(True); p.setFont(f); nm = s.bone_name(ob, hv['bone']); w = QFontMetrics(f).horizontalAdvance(nm) + 12
+                bx = min(max(2, x + 14), 638 - w); by = max(2, y - 30)
+                st(p, '#ffffff', INK, 1.5); p.drawRoundedRect(QRectF(bx, by, w, 20), 5, 5); p.setPen(QColor(INK)); p.drawText(QRectF(bx, by, w, 20), Qt.AlignmentFlag.AlignCenter, nm)
             if drag and drag.get('tgt'):
                 p.setPen(QPen(QColor('#2a9d8f'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, *drag['tgt'], 13)
 
     # ---- mouse na cena ----
-    def on_press(s, x, y):
-        hit = None
-        for ob in reversed(s.OB):
+    def nearest_handle(s, x, y, r=18):
+        """Articulação mais próxima do mouse (a do objeto selecionado tem pequena preferência)."""
+        best, bd = None, r
+        for ob in s.OB:
             if not is_sk(ob['k']) or ob['id'] not in s.cur: continue
             q = s.cur[ob['id']]; bs = bones_of(ob['k']); o = fk(q, bs)
             for n, *_ in bs:
-                wx, wy = W(q, o[n]['x1'], o[n]['y1'])
-                if math.hypot(x - wx, y - wy) < 18: hit = {'id': ob['id'], 'bone': n}; break
-            if hit: break
+                wx, wy = W(q, o[n]['x1'], o[n]['y1']); d = math.hypot(x - wx, y - wy) - (4 if ob['id'] == s.sel else 0)
+                if d <= bd: bd, best = d, {'id': ob['id'], 'bone': n}
+        return best
+
+    def bone_name(s, ob, bone):
+        if is_cu(ob['k']):
+            p = next((x for x in CH[int(ob['k'][1:])]['parts'] if x['id'] == bone), None)
+            if p: return p.get('n') or bone
+        return LB.get(bone, bone)
+
+    def on_press(s, x, y):
+        hit = s.nearest_handle(x, y)
         if not hit:
             for ob in reversed(s.OB):
                 q = s.cur.get(ob['id'])
                 if q and math.hypot(x - q['x'], y - q['y']) < (20 if is_sk(ob['k']) else 30) * max(.7, q['s']):
                     hit = {'id': ob['id'], 'bone': None, 'off': (q['x'] - x, q['y'] - y)}; break
-        s.sel = hit['id'] if hit else None; s.refresh(); return hit
+        s.sel = hit['id'] if hit else None; s.hover = hit if hit and hit['bone'] else None; s.refresh(); return hit
 
     def on_move(s, d, x, y, shift=False):
         ob = s.ob_of(d['id']); q = s.cur.get(d['id'])
@@ -734,37 +755,53 @@ def tmpl(t):
 
 
 class EdCanvas(QWidget):
-    def __init__(s, ed): super().__init__(); s.ed = ed; s.setFixedSize(460, 400)
+    """Área de montagem: arraste uma bolinha para mover a parte, arraste o fundo para mover a câmera, roda do mouse dá zoom."""
+    def __init__(s, ed):
+        super().__init__(); s.ed = ed; s.setMinimumSize(460, 400); s.setMouseTracking(True)
+        s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); s.mode = None; s.last = None; s.hover = None
+    def hit(s, x, y, r=16):
+        ed = s.ed; q = ed.q(); o = fk(q, ed.bones()); best, bd = None, r
+        for part in ed.parts:
+            wx, wy = W(q, o[part['id']]['x1'], o[part['id']]['y1']); d = math.hypot(x - wx, y - wy) - (3 if part['id'] == ed.ksel else 0)
+            if d <= bd: bd, best = d, part['id']
+        return best
     def paintEvent(s, e):
         ed = s.ed; p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform); p.fillRect(s.rect(), QColor('white'))
-        p.setPen(QPen(QColor(120, 140, 170, 50), 1))
-        for i in range(0, 461, 40): p.drawLine(i, 0, i, 400)
-        for j in range(0, 401, 40): p.drawLine(0, j, 460, j)
-        q = ed.q(); p.save(); p.translate(ed.kx, ed.ky); p.scale(1.3, 1.3); draw_parts(p, ed.parts, q); p.restore()
+        g = 40 * ed.zoom; p.setPen(QPen(QColor(120, 140, 170, 50), 1)); x = ed.kx % g
+        while x < s.width(): p.drawLine(int(x), 0, int(x), s.height()); x += g
+        y = ed.ky % g
+        while y < s.height(): p.drawLine(0, int(y), s.width(), int(y)); y += g
+        q = ed.q(); p.save(); p.translate(ed.kx, ed.ky); p.scale(ed.zoom, ed.zoom); draw_parts(p, ed.parts, q); p.restore()
         o = fk(q, ed.bones())
-        for x in ed.parts:
-            wx, wy = W(q, o[x['id']]['x1'], o[x['id']]['y1']); on = x['id'] == ed.ksel
+        for x_ in ed.parts:
+            wx, wy = W(q, o[x_['id']]['x1'], o[x_['id']]['y1']); on = x_['id'] == ed.ksel
             st(p, '#ffb703' if on else '#ff5d3a', INK if on else '#ffffff', 2.5); circ(p, wx, wy, 9 if on else 7)
-        st(p, INK, None); circ(p, ed.kx, ed.ky, 8)
+        st(p, INK, None); circ(p, ed.kx, ed.ky, 6)
+        hv = s.mode if s.mode not in (None, 'pan') else s.hover
+        part = ed.part(hv) if hv else None
+        if part:
+            wx, wy = W(q, o[part['id']]['x1'], o[part['id']]['y1']); st(p, None, '#ffffff', 4); circ(p, wx, wy, 12); st(p, None, INK, 2); circ(p, wx, wy, 12)
+            f = QFont(); f.setPixelSize(12); f.setBold(True); p.setFont(f); nm = part.get('n') or part['id']; w = QFontMetrics(f).horizontalAdvance(nm) + 12
+            bx = min(max(2, wx + 14), s.width() - w - 2); by = max(2, wy - 30)
+            st(p, '#ffffff', INK, 1.5); p.drawRoundedRect(QRectF(bx, by, w, 20), 5, 5); p.setPen(QColor(INK)); p.drawText(QRectF(bx, by, w, 20), Qt.AlignmentFlag.AlignCenter, nm)
     def mousePressEvent(s, e):
-        ed = s.ed; q = ed.q(); o = fk(q, ed.bones()); x, y = e.position().x(), e.position().y(); ed.kd = None
-        for part in reversed(ed.parts):
-            wx, wy = W(q, o[part['id']]['x1'], o[part['id']]['y1'])
-            if math.hypot(x - wx, y - wy) < 14: ed.kd = part['id']; ed.select(part['id']); break
-        if not ed.kd and math.hypot(x - ed.kx, y - ed.ky) < 14: ed.kd = 'root'
+        ed = s.ed; x, y = e.position().x(), e.position().y(); s.last = (x, y); s.mode = 'pan'
+        if e.button() == Qt.MouseButton.LeftButton:
+            pid = s.hit(x, y)
+            if pid: ed.select(pid); s.mode = pid
         s.update()
     def mouseMoveEvent(s, e):
-        ed = s.ed
-        if not ed.kd: return
-        x, y = e.position().x(), e.position().y()
-        if ed.kd == 'root': ed.kx, ed.ky = max(20, min(440, x)), max(20, min(380, y))
-        else:
-            q = ed.q(); o = fk(q, ed.bones()); part = ed.part(ed.kd); lx, ly = (x - ed.kx) / 1.3, (y - ed.ky) / 1.3
-            pa = 0 if part['p'] == 'r' else o[part['p']]['abs']; b = o[part['id']]
-            part['len'] = max(6, min(140, round(math.hypot(lx - b['x0'], ly - b['y0']))))
-            part['ang'] = math.atan2(lx - b['x0'], ly - b['y0']) - pa; ed.sync_len()
-        s.update()
-    def mouseReleaseEvent(s, e): s.ed.kd = None
+        ed = s.ed; x, y = e.position().x(), e.position().y()
+        if s.mode is None:
+            h = s.hit(x, y)
+            if h != s.hover: s.hover = h; s.update()
+            return
+        if s.mode == 'pan': ed.kx += x - s.last[0]; ed.ky += y - s.last[1]
+        else: ed.move_part(s.mode, (x - ed.kx) / ed.zoom, (y - ed.ky) / ed.zoom, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        s.last = (x, y); s.update()
+    def mouseReleaseEvent(s, e): s.mode = None; s.update()
+    def wheelEvent(s, e):
+        ed = s.ed; f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15; mp = e.position(); ed.zoom_at(mp.x(), mp.y(), f)
 
 
 class PadCanvas(QWidget):
@@ -819,15 +856,20 @@ class CharEditor(QDialog):
         super().__init__(app); s.app = app; s.cid = cid; s.new = cid is None; s.setWindowTitle('Construtor de personagem')
         if s.new: name, s.parts = 'Meu personagem', tmpl('hum')
         else: name, s.parts = CH[cid]['name'], copy.deepcopy(CH[cid]['parts'])
-        s.ksel = s.parts[0]['id']; s.kx, s.ky, s.kd, s.arm, s.busy = 230, 170, None, False, False
-        h = QHBoxLayout(s); left = QVBoxLayout(); h.addLayout(left); s.cv = EdCanvas(s); left.addWidget(s.cv)
-        hint = QLabel('Arraste a bolinha de uma parte para mudar o ângulo e o tamanho.\nArraste o ponto escuro para mover o personagem.'); left.addWidget(hint); left.addStretch()
+        s.ksel = s.parts[0]['id']; s.kx, s.ky, s.zoom, s.arm, s.busy = 230, 170, 1.3, False, False; s.resize(1060, 700)
+        h = QHBoxLayout(s); left = QVBoxLayout(); h.addLayout(left); s.cv = EdCanvas(s); left.addWidget(s.cv, 1)
+        zr = QHBoxLayout(); left.addLayout(zr)
+        for t, f in (('−', lambda: s.zoom_at(s.cv.width() / 2, s.cv.height() / 2, 1 / 1.25)), ('+', lambda: s.zoom_at(s.cv.width() / 2, s.cv.height() / 2, 1.25)), ('Enquadrar', s.fit)):
+            b = QPushButton(t); b.clicked.connect(f); zr.addWidget(b)
+        zr.addStretch()
+        hint = QLabel('Arraste uma bolinha para mover a parte. Com Shift, só aquela parte se move e as ligadas a ela ficam no lugar.\n'
+                      'Arraste o fundo (ou use o botão direito) para mover a câmera. A roda do mouse dá zoom.'); hint.setWordWrap(True); left.addWidget(hint)
         r = QVBoxLayout(); h.addLayout(r)
         s.ename = QLineEdit(name); s.ename.setMaxLength(16); r.addLayout(s.row('Nome', s.ename))
         if s.new:
             s.etpl = QComboBox(); [s.etpl.addItem(a, b) for a, b in (('Humanoide', 'hum'), ('Quadrúpede', 'quad'), ('Só um osso', 'vazio'))]
             s.etpl.activated.connect(s.on_tpl); r.addLayout(s.row('Começar com', s.etpl))
-        s.pl = QListWidget(); s.pl.setMaximumHeight(130); s.pl.currentRowChanged.connect(s.on_row); r.addWidget(s.pl)
+        s.pl = QListWidget(); s.pl.setMaximumHeight(210); s.pl.currentRowChanged.connect(s.on_row); r.addWidget(s.pl)
         r.addLayout(s.btns((('+ Parte', s.add), ('Espelhar', s.mirror), ('Remover', s.remove))))
         r.addLayout(s.btns((('📁 Imagem do computador', s.import_img), ('✏️ Desenhar', s.draw_new))))
         s.msg = QLabel(); s.msg.setWordWrap(True); r.addWidget(s.msg)
@@ -837,7 +879,7 @@ class CharEditor(QDialog):
         s.fsh = QComboBox(); [s.fsh.addItem(a, b) for a, b in (('Linha', 'linha'), ('Oval', 'oval'), ('Retângulo', 'rect'), ('Círculo', 'circulo'), ('Imagem', 'img'), ('Invisível', 'nenhum'))]
         s.fsh.activated.connect(lambda _: s.setp('sh', s.fsh.currentData())); pv.addLayout(s.row('Forma', s.fsh))
         s.sl = {}
-        for key, lab, lo, hi in (('len', 'Comprimento', 6, 140), ('w', 'Espessura', 2, 40), ('rad', 'Raio', 5, 40), ('sz', 'Tamanho da imagem', 16, 300), ('t', 'Posição na parte', 0, 100), ('rot', 'Giro da imagem', -180, 180)):
+        for key, lab, lo, hi in (('len', 'Comprimento', 6, 400), ('w', 'Espessura', 2, 40), ('rad', 'Raio', 5, 40), ('sz', 'Tamanho da imagem', 16, 300), ('t', 'Posição na parte', 0, 100), ('rot', 'Giro da imagem', -180, 180)):
             w = QSlider(Qt.Orientation.Horizontal); w.setRange(lo, hi); w.valueChanged.connect(lambda v, k=key: s.on_slider(k, v))
             s.sl[key] = (s.row(lab, w, True), w); pv.addWidget(s.sl[key][0])
         s.fface = QComboBox(); [s.fface.addItem(a, b) for a, b in (('Nenhum', 0), ('De frente', 1), ('De lado', 2))]
@@ -873,7 +915,7 @@ class CharEditor(QDialog):
     # ---- modelo ----
     def part(s, i): return next((x for x in s.parts if x['id'] == i), None)
     def bones(s): return [(x['id'], x['p'], x['len'], x['ang']) for x in s.parts]
-    def q(s): return {'x': s.kx, 'y': s.ky, 's': 1.3, 'r': 0.0, 'a': {x['id']: x['ang'] for x in s.parts}}
+    def q(s): return {'x': s.kx, 'y': s.ky, 's': s.zoom, 'r': 0.0, 'a': {x['id']: x['ang'] for x in s.parts}}
     def nid(s, extra=()):
         i = 1
         while any(x['id'] == 'p%d' % i for x in list(s.parts) + list(extra)): i += 1
@@ -925,6 +967,39 @@ class CharEditor(QDialog):
         p = s.part(s.ksel); c = QColorDialog.getColor(QColor(p['c']), s)
         if c.isValid(): p['c'] = c.name(); s.load_props(); s.cv.update()
     def on_tpl(s, _): s.parts = tmpl(s.etpl.currentData()); s.ksel = s.parts[0]['id']; s.fill_list(); s.load_props(); s.cv.update()
+
+    # ---- câmera e movimento de partes ----
+    def zoom_at(s, x, y, f):
+        nz = max(.08, min(8.0, s.zoom * f)); s.kx = x - (x - s.kx) * nz / s.zoom; s.ky = y - (y - s.ky) * nz / s.zoom; s.zoom = nz; s.cv.update()
+    def fit(s):
+        """Enquadra o personagem inteiro na área de montagem."""
+        if not s.parts: s.kx, s.ky, s.zoom = s.cv.width() / 2, s.cv.height() / 2, 1.3; s.cv.update(); return
+        o = fk(s.q(), s.bones()); xs, ys = [0.0], [0.0]
+        for x in s.parts:
+            e = o[x['id']]; ext = 0
+            if x['sh'] == 'img': ext = x.get('sz', 100) / 2; t = x.get('t', 1.0); cx_, cy_ = e['x0'] + (e['x1'] - e['x0']) * t, e['y0'] + (e['y1'] - e['y0']) * t
+            else: cx_, cy_ = e['x1'], e['y1']; ext = x['rad'] * 1.7 if x['sh'] == 'circulo' else x['w'] / 2
+            for px, py in ((e['x0'], e['y0']), (e['x1'], e['y1']), (cx_ - ext, cy_ - ext), (cx_ + ext, cy_ + ext)): xs.append(px); ys.append(py)
+        bw, bh = max(xs) - min(xs), max(ys) - min(ys); W_, H_ = s.cv.width(), s.cv.height()
+        s.zoom = max(.08, min(4.0, min((W_ - 60) / max(bw, 1), (H_ - 60) / max(bh, 1))))
+        s.kx = W_ / 2 - (min(xs) + max(xs)) / 2 * s.zoom; s.ky = H_ / 2 - (min(ys) + max(ys)) / 2 * s.zoom; s.cv.update()
+    def showEvent(s, e):
+        super().showEvent(e); QTimer.singleShot(0, s.fit)
+    def move_part(s, pid, lx, ly, pin=False):
+        """Move a ponta de uma parte para (lx, ly). Com pin=True, as partes ligadas a ela ficam onde estavam."""
+        part = s.part(pid)
+        if not part: return
+        bs = s.bones(); o = fk(s.q(), bs); b = o[pid]; kids = [x for x in s.parts if x['p'] == pid]
+        pa = 0 if part['p'] == 'r' else o[part['p']]['abs']
+        part['len'] = max(6, min(2000, round(math.hypot(lx - b['x0'], ly - b['y0'])))); part['ang'] = math.atan2(lx - b['x0'], ly - b['y0']) - pa
+        if pin and kids:
+            o2 = fk(s.q(), s.bones())  # geometria já com a parte movida
+            for k in kids:
+                old = o[k['id']]; sx, sy = o2[pid]['x1'], o2[pid]['y1']; dx, dy = old['x1'] - sx, old['y1'] - sy
+                ab = math.atan2(dx, dy); k['len'] = max(6, math.hypot(dx, dy)); k['ang'] = ab - o2[pid]['abs']
+                for g in s.parts:
+                    if g['p'] == k['id']: g['ang'] -= ab - old['abs']
+        s.sync_len()
 
     # ---- partes ----
     def reparent(s, newp):
