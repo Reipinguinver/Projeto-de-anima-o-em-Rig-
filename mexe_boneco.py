@@ -6,6 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout)
 
+VERSION = "1.5"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -333,7 +334,7 @@ class Track(QWidget):
 # ---------------- janela principal ----------------
 class Main(QMainWindow):
     def __init__(s):
-        super().__init__(); s.setWindowTitle('Mexe-Boneco'); s.resize(1180, 760)
+        super().__init__(); s.setWindowTitle('Mexe-Boneco %s' % VERSION); s.resize(1180, 760)
         s.OB, s.uid, s.sel, s.K, s.cur = [], 1, None, [], {}
         s.N, s.fps, s.frame, s.playing, s.t0 = 48, 12, 0, False, 0.0
         s.bg, s.ch, s.busy = '#ffffff', '#14213d', False
@@ -687,7 +688,11 @@ class Main(QMainWindow):
         save_chars(); s.rebuild_lib(); s.add_obj('c%d' % cid); return cid
 
     def open_editor(s, cid):
+        import editor
         from editor import CharEditor
+        if getattr(editor, 'VERSION', None) != VERSION:
+            QMessageBox.warning(s, 'Arquivos desatualizados', 'O programa (%s) e o editor.py (%s) são de versões diferentes.\n'
+                                'Envie os dois arquivos ao GitHub e gere o programa de novo.' % (VERSION, getattr(editor, 'VERSION', 'antiga')))
         CharEditor(s, cid).exec()
 
     def after_char(s, cid, oldM, new):
