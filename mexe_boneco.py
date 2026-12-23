@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, 
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
     QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox)
 
-VERSION = "2.0"
+VERSION = "2.1"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -373,7 +373,7 @@ class Main(QMainWindow):
         for txt, st_ in (('Aparecer a partir daqui', True), ('Sumir a partir daqui', False)):
             bt = QPushButton(txt); bt.clicked.connect(lambda _=0, v=st_: s.life_here(v)); sl.addWidget(bt)
         s.bed = QPushButton('✎ Editar personagem'); s.bed.clicked.connect(s.edit_sel); sl.addWidget(s.bed)
-        d = QPushButton('Remover da cena'); d.clicked.connect(s.del_sel); sl.addWidget(d)
+        d = QPushButton('Remover da cena'); d.clicked.connect(s.ask_remove); sl.addWidget(d)
         sv.addWidget(s.selp); h.addWidget(side)
         col = QVBoxLayout(); h.addLayout(col, 1)
         s.stage = Stage(s); col.addWidget(s.stage, 1)
@@ -603,6 +603,22 @@ class Main(QMainWindow):
         elif s.frame - 1 < ob.get('f0', 0): s.del_sel(); return   # nunca chegaria a aparecer
         else: ob['f1'] = s.frame - 1
         s.go(s.frame)
+
+    def ask_remove(s):
+        """Pergunta se o objeto sai da cena desde o início ou só a partir do quadro atual."""
+        ob = s.ob_of(s.sel)
+        if not ob: return
+        box = QMessageBox(s); box.setWindowTitle('Remover da cena'); box.setIcon(QMessageBox.Icon.Question)
+        box.setText('Remover "%s" a partir de quando?' % kind_name(ob['k']))
+        box.setInformativeText('Desde o início: o objeto some de todos os quadros.\n'
+                               'Só a partir deste quadro: ele continua existindo nos quadros anteriores.')
+        b0 = box.addButton('Desde o início', QMessageBox.ButtonRole.DestructiveRole)
+        b1 = box.addButton('Só a partir deste quadro (%d)' % (s.frame + 1), QMessageBox.ButtonRole.AcceptRole)
+        bc = box.addButton('Cancelar', QMessageBox.ButtonRole.RejectRole); box.setEscapeButton(bc)
+        if s.frame <= ob.get('f0', 0): b1.setEnabled(False); b1.setToolTip('O objeto ainda não existia antes deste quadro.')
+        box.exec(); c = box.clickedButton()
+        if c is b0: s.del_sel()
+        elif c is b1: s.life_here(False)
 
     def del_sel(s):
         i = s.sel
