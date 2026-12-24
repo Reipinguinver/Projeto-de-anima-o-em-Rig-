@@ -1,12 +1,12 @@
 """Mexe-Boneco: editor de animação 2D com bonecos articulados (PySide6)."""
 import sys, os, json, math, base64, copy, time, subprocess
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
-from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics)
+from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics, QTransform, QLinearGradient, QBrush)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
-    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox)
+    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox, QMenu, QInputDialog)
 
-VERSION = "2.1"
+VERSION = "2.2"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -101,6 +101,10 @@ def kind_h(k):
     if k in PROPS: return PROPS[k][2]
     o = fk({'a': def_a(k)}, bones_of(k))
     return max(0, round(max(v['y1'] for n, v in o.items() if n != 'r')))
+def rnd(i):
+    """Número pseudo-aleatório fixo (0 a 1) para o cenário: o mesmo lugar sempre tem a mesma decoração."""
+    h = (int(i) * 374761393 + 668265263) & 0xffffffff; h = ((h ^ (h >> 13)) * 1274126177) & 0xffffffff
+    return (h ^ (h >> 16)) / 4294967295
 def da(x, y): return (y - x + PI) % (2 * PI) - PI
 
 
@@ -301,31 +305,67 @@ def draw_kind(p, app, ob, q):
 
 
 class Stage(QWidget):
+    """Palco: mundo sem limites. A visão do usuário (livre) é independente da câmera da animação."""
     def __init__(s, m):
-        super().__init__(); s.m = m; s.setMinimumSize(640, 400); s.drag = None
+        super().__init__(); s.m = m; s.setMinimumSize(640, 400); s.drag = None; s.pan = None; s.camd = None
         s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); s.setMouseTracking(True)
+        s.tr = QTransform(); s.inv = QTransform()
+    def fit(s): return min(s.width() / 640, s.height() / 400)
+    def make_tr(s):
+        m = s.m; w, h = s.width(), s.height(); t = QTransform()
+        if m.thru:   # vendo pela câmera da animação: o que o vídeo mostra
+            sc = s.fit(); t.translate((w - 640 * sc) / 2, (h - 400 * sc) / 2); t.scale(sc, sc); t.translate(320, 200)
+            t.scale(m.cam['z'], m.cam['z']); t.translate(-m.cam['x'], -m.cam['y'])
+        else:
+            if m.vz is None: m.vz = s.fit()
+            t.translate(w / 2, h / 2); t.scale(m.vz, m.vz); t.translate(-m.vx, -m.vy)
+        s.tr = t; s.inv = t.inverted()[0]; m.pxu = 1 / math.hypot(t.m11(), t.m12())
     def geo(s):
-        sc = min(s.width() / 640, s.height() / 400); return sc, (s.width() - 640 * sc) / 2, (s.height() - 400 * sc) / 2
-    def pt(s, e):
-        sc, ox, oy = s.geo(); return (e.position().x() - ox) / sc, (e.position().y() - oy) / sc
+        s.make_tr(); sc = math.hypot(s.tr.m11(), s.tr.m12()); return sc, s.tr.dx(), s.tr.dy()
+    def world(s, e):
+        s.make_tr(); q = s.inv.map(e.position()); return q.x(), q.y()
     def paintEvent(s, e):
-        p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform)
-        p.fillRect(s.rect(), QColor('#cfd9e6')); sc, ox, oy = s.geo(); p.translate(ox, oy); p.scale(sc, sc)
-        p.setClipRect(QRectF(0, 0, 640, 400)); s.m.paint_scene(p, s.m.cur, not s.m.playing, s.m.sel, s.drag)
+        m = s.m; p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform)
+        p.fillRect(s.rect(), QColor('#cfd9e6')); s.make_tr()
+        if m.thru:
+            sc = s.fit(); p.setClipRect(QRectF((s.width() - 640 * sc) / 2, (s.height() - 400 * sc) / 2, 640 * sc, 400 * sc)); view = m.cam_rect()
+        else:
+            a = s.inv.map(QPointF(0, 0)); b = s.inv.map(QPointF(s.width(), s.height())); view = (a.x(), a.y(), b.x(), b.y())
+        p.setWorldTransform(s.tr)
+        m.paint_scene(p, m.cur, not m.playing and not m.cam_mode, m.sel, s.drag, None, view, not m.thru)
     def mousePressEvent(s, e):
-        if e.button() == Qt.MouseButton.LeftButton and not s.m.playing: s.drag = s.m.on_press(*s.pt(e)); s.update()
+        m = s.m; x, y = s.world(e); b = e.button(); pe = e.position()
+        if b in (Qt.MouseButton.MiddleButton, Qt.MouseButton.RightButton) and not m.thru: s.pan = (pe.x(), pe.y(), m.vx, m.vy); return
+        if b != Qt.MouseButton.LeftButton or m.playing: return
+        if m.cam_mode: s.camd = (x, y); return
+        s.drag = m.on_press(x, y)
+        if not s.drag and not m.thru: s.pan = (pe.x(), pe.y(), m.vx, m.vy)
+        s.update()
     def mouseMoveEvent(s, e):
-        if s.drag: s.m.on_move(s.drag, *s.pt(e), bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)); s.update()
-        elif not s.m.playing:
-            h = s.m.nearest_handle(*s.pt(e))
-            if h != s.m.hover: s.m.hover = h; s.update()
+        m = s.m; pe = e.position()
+        if s.pan: m.vx = s.pan[2] - (pe.x() - s.pan[0]) / m.vz; m.vy = s.pan[3] - (pe.y() - s.pan[1]) / m.vz; s.update(); return
+        x, y = s.world(e)
+        if s.camd: m.cam['x'] += x - s.camd[0]; m.cam['y'] += y - s.camd[1]; s.camd = (x, y); s.update()
+        elif s.drag: m.on_move(s.drag, x, y, bool(e.modifiers() & Qt.KeyboardModifier.ShiftModifier)); s.update()
+        elif not m.playing and not m.cam_mode:
+            h = m.nearest_handle(x, y)
+            if h != m.hover: m.hover = h; s.update()
     def mouseReleaseEvent(s, e):
+        if s.pan: s.pan = None
+        if s.camd: s.camd = None; s.m.cam_commit()
         if s.drag: s.drag = None; s.m.on_release()
+        s.update()
+    def wheelEvent(s, e):
+        m = s.m; f = 1.15 if e.angleDelta().y() > 0 else 1 / 1.15
+        if m.cam_mode: m.cam_zoom(f)                      # zoom da câmera da animação
+        elif not m.thru:                                  # zoom da visão do usuário, em torno do mouse
+            wx, wy = s.world(e); pe = e.position(); nz = max(.05, min(8.0, m.vz * f)); m.vz = nz
+            m.vx = wx - (pe.x() - s.width() / 2) / nz; m.vy = wy - (pe.y() - s.height() / 2) / nz
         s.update()
 
 
 class Track(QWidget):
-    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(36)
+    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(54)
     def pos(s, t): return 10 + t / max(1, s.m.N - 1) * (s.width() - 20)
     def paintEvent(s, e):
         p = QPainter(s); ob = s.m.ob_of(s.m.sel)
@@ -335,8 +375,13 @@ class Track(QWidget):
         for k in s.m.K:
             x = s.pos(k['t']); on = k['t'] == s.m.frame
             p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#ffb703')); p.drawRoundedRect(QRectF(x - 8, 2, 16, 22), 5, 5)
+        p.setPen(QColor('#3a86ff')); p.drawText(QRectF(0, 36, 14, 16), Qt.AlignmentFlag.AlignCenter, '🎥')
+        for k in s.m.CK:  # quadros-chave da câmera da animação (linha de baixo)
+            x = s.pos(k['t']); on = k['t'] == s.m.frame
+            p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#3a86ff')); p.drawRoundedRect(QRectF(x - 6, 38, 12, 13), 4, 4)
     def mousePressEvent(s, e):
-        for k in s.m.K:
+        ks = s.m.CK if e.position().y() > 35 else s.m.K
+        for k in ks:
             if abs(e.position().x() - s.pos(k['t'])) < 10: s.m.go(k['t']); return
 
 
@@ -347,6 +392,9 @@ class Main(QMainWindow):
         s.OB, s.uid, s.sel, s.K, s.cur = [], 1, None, [], {}
         s.N, s.fps, s.frame, s.playing, s.t0 = 48, 12, 0, False, 0.0
         s.bg, s.ch, s.busy, s.hover = '#ffffff', '#14213d', False, None
+        s.CK, s.cam, s.cam_mode, s.thru = [], {'x': 320.0, 'y': 200.0, 'z': 1.0}, False, False   # câmera da animação
+        s.vx, s.vy, s.vz, s.pxu = 320.0, 200.0, None, 1.0                                        # visão livre do usuário
+        s.scn, s.grid_on = {'tipo': 'liso', 'img': None, 'sz': 1280}, True
         s.build_ui(); s.build_menu(); s.rebuild_lib()
         s.timer = QTimer(s); s.timer.timeout.connect(s.tick); s.new_scene()
 
@@ -376,6 +424,20 @@ class Main(QMainWindow):
         d = QPushButton('Remover da cena'); d.clicked.connect(s.ask_remove); sl.addWidget(d)
         sv.addWidget(s.selp); h.addWidget(side)
         col = QVBoxLayout(); h.addLayout(col, 1)
+        tb = QHBoxLayout(); col.addLayout(tb)
+        s.bcam = QPushButton('🎥 Câmera'); s.bcam.setCheckable(True); s.bcam.setToolTip('Editar a câmera da animação: arraste para mover e use a roda do mouse para o zoom'); s.bcam.toggled.connect(s.set_cam_mode); tb.addWidget(s.bcam)
+        s.bthru = QPushButton('👁 Ver pela câmera'); s.bthru.setCheckable(True); s.bthru.setToolTip('Mostra exatamente o que o vídeo exibirá'); s.bthru.toggled.connect(s.set_thru); tb.addWidget(s.bthru)
+        tb.addWidget(QLabel('Zoom da câmera')); s.czoom = s.slider(20, 400, 100, s.on_czoom); s.czoom.setFixedWidth(110); tb.addWidget(s.czoom)
+        for txt, fn in (('+ Quadro-chave da câmera', s.cam_key_here), ('Remover', s.cam_key_del)):
+            bb = QPushButton(txt); bb.clicked.connect(fn); tb.addWidget(bb)
+        s.bscn = QPushButton('🏞 Cenário'); mn = QMenu(s)
+        for nm, tp in (('Liso (cor de fundo)', 'liso'), ('Campo', 'campo'), ('Noite', 'noite'), ('Deserto', 'deserto'), ('Cidade', 'cidade')):
+            mn.addAction(nm).triggered.connect(lambda _=0, t=tp: s.set_scn(t))
+        mn.addSeparator(); mn.addAction('Imagem do computador…').triggered.connect(lambda: s.scn_image()); mn.addAction('Largura da imagem…').triggered.connect(lambda: s.scn_width())
+        s.bscn.setMenu(mn); tb.addWidget(s.bscn)
+        bc = QPushButton('Centralizar visão'); bc.clicked.connect(s.center_view); tb.addWidget(bc)
+        s.chk_grid = QCheckBox('Grade'); s.chk_grid.setChecked(True); s.chk_grid.toggled.connect(lambda v: (setattr(s, 'grid_on', v), s.stage.update())); tb.addWidget(s.chk_grid)
+        tb.addStretch()
         s.stage = Stage(s); col.addWidget(s.stage, 1)
         s.track = Track(s); col.addWidget(s.track)
         s.scrub = s.slider(0, 47, 0, s.on_scrub); col.addWidget(s.scrub)
@@ -460,11 +522,11 @@ class Main(QMainWindow):
         s.K.append(e); s.K.sort(key=lambda k: k['t'])
 
     def go(s, f):
-        s.frame = max(0, min(s.N - 1, f)); s.cur = s.pose_at(s.frame); s.refresh()
+        s.frame = max(0, min(s.N - 1, f)); s.cur = s.pose_at(s.frame); s.cam = s.cam_at(s.frame); s.refresh()
 
     def refresh(s):
         s.busy = True
-        s.scrub.setRange(0, s.N - 1); s.scrub.setValue(s.frame)
+        s.scrub.setRange(0, s.N - 1); s.scrub.setValue(s.frame); s.czoom.setValue(round(s.cam['z'] * 100))
         s.info.setText('Quadro %d / %d     %d quadro(s)-chave' % (s.frame + 1, s.N, len(s.K)))
         ob = s.ob_of(s.sel); s.selp.setVisible(bool(ob))
         if ob:
@@ -478,10 +540,11 @@ class Main(QMainWindow):
 
     def new_scene(s):
         s.stop(); s.OB, s.K, s.cur, s.sel, s.frame = [], [], {}, None, 0
+        s.CK, s.cam, s.scn = [], {'x': 320.0, 'y': 200.0, 'z': 1.0}, {'tipo': 'liso', 'img': None, 'sz': 1280}
         s.add_obj('boneco'); s.go(0)
 
     def add_obj(s, k):
-        s.stop(); n = len(s.OB); b = {'x': 120 + (n * 80) % 400, 'y': PROP_Y.get(k, 350 - kind_h(k)), 's': 1.0, 'r': 0.0}
+        s.stop(); n = len(s.OB); cxv = s.cam['x'] if s.thru else s.vx; b = {'x': cxv + ((n % 5) - 2) * 70, 'y': PROP_Y.get(k, 350 - kind_h(k)), 's': 1.0, 'r': 0.0}
         if is_sk(k): b['a'] = def_a(k)
         ob = {'id': s.uid, 'k': k, 't': 'Oi!', 'b': b, 'f0': s.frame, 'f1': None}; s.uid += 1
         if k == 'boneco' and not n: b['x'] = 320
@@ -490,53 +553,165 @@ class Main(QMainWindow):
 
     def snap_p(s, ob, q):
         if not s.snap.isChecked(): return
-        q['x'] = max(0, min(640, round(q['x'] / 40) * 40)); y = round(q['y'] / 40) * 40; h = kind_h(ob['k'])
+        q['x'] = round(q['x'] / 40) * 40; y = round(q['y'] / 40) * 40; h = kind_h(ob['k'])
         if h:
             g = 350 - h * q['s']
             if abs(q['y'] - g) < abs(q['y'] - y): y = g
-        q['y'] = max(0, min(400, y))
+        q['y'] = y
 
-    # ---- desenho da cena ----
-    def paint_scene(s, p, cur, handles, sel, drag, frame=None):
-        fr = s.frame if frame is None else frame
-        p.fillRect(QRectF(0, 0, 640, 400), QColor(s.bg)); p.setPen(QPen(QColor(120, 140, 170, 46), 1))
-        for i in range(0, 641, 40): p.drawLine(i, 0, i, 400)
-        for j in range(0, 401, 40): p.drawLine(0, j, 640, j)
-        if drag and not drag['bone'] and s.snap.isChecked():
+    # ---- câmera da animação ----
+    def cam_at(s, f):
+        K = s.CK
+        if not K: return {'x': 320.0, 'y': 200.0, 'z': 1.0}
+        a = b = None
+        for k in K:
+            if k['t'] <= f: a = k
+            if k['t'] >= f and b is None: b = k
+        if a is None: return {x: b[x] for x in 'xyz'}
+        if b is None or a is b: return {x: a[x] for x in 'xyz'}
+        u = EASE[s.ease.currentData()]((f - a['t']) / (b['t'] - a['t']))
+        return {'x': a['x'] + (b['x'] - a['x']) * u, 'y': a['y'] + (b['y'] - a['y']) * u, 'z': math.exp(math.log(a['z']) + (math.log(b['z']) - math.log(a['z'])) * u)}
+
+    def cam_rect(s, c=None):
+        c = c or s.cam; return (c['x'] - 320 / c['z'], c['y'] - 200 / c['z'], c['x'] + 320 / c['z'], c['y'] + 200 / c['z'])
+
+    def set_cam_key(s, t, c):
+        e = {'t': t, 'x': c['x'], 'y': c['y'], 'z': c['z']}
+        for i, k in enumerate(s.CK):
+            if k['t'] == t: s.CK[i] = e; return
+        s.CK.append(e); s.CK.sort(key=lambda k: k['t'])
+
+    def cam_commit(s): s.set_cam_key(s.frame, s.cam); s.refresh()
+    def cam_zoom(s, f): s.cam['z'] = max(.2, min(4.0, s.cam['z'] * f)); s.cam_commit()
+    def on_czoom(s, v):
+        if not s.busy: s.cam['z'] = v / 100; s.cam_commit()
+    def cam_key_here(s): s.cam_commit()
+    def cam_key_del(s): s.CK = [k for k in s.CK if k['t'] != s.frame]; s.go(s.frame)
+    def set_cam_mode(s, on):
+        s.cam_mode = on
+        if on and s.thru: s.bthru.setChecked(False)
+        s.stage.update()
+    def set_thru(s, on):
+        s.thru = on
+        if on and s.cam_mode: s.bcam.setChecked(False)
+        s.stage.update()
+    def center_view(s): s.vx, s.vy, s.vz = 320.0, 200.0, None; s.stage.update()
+
+    # ---- cenários ----
+    def set_scn(s, t): s.scn['tipo'] = t; s.stage.update()
+    def scn_image(s, path=None):
+        path = path or QFileDialog.getOpenFileName(s, 'Imagem do cenário', '', 'Imagens (*.png *.jpg *.jpeg *.bmp *.webp)')[0]
+        if not path: return
+        im = QImage(path)
+        if im.isNull(): QMessageBox.warning(s, 'Cenário', 'Não foi possível abrir essa imagem.'); return
+        if im.width() > 2048: im = im.scaledToWidth(2048, Qt.TransformationMode.SmoothTransformation)
+        s.scn.update(tipo='imagem', img=to_b64(im)); s.stage.update()
+    def scn_width(s, v=None):
+        if v is None: v, ok = QInputDialog.getInt(s, 'Cenário', 'Largura da imagem (unidades do palco):', int(s.scn.get('sz', 1280)), 100, 20000)
+        else: ok = True
+        if ok: s.scn['sz'] = v; s.stage.update()
+
+    def draw_scenario(s, p, v):
+        x0, y0, x1, y1 = v; t = s.scn['tipo']; w = x1 - x0; G = 350
+        if t in ('liso', 'imagem'):
+            p.fillRect(QRectF(x0 - 2, y0 - 2, w + 4, y1 - y0 + 4), QColor(s.bg))
+            if t == 'imagem' and s.scn.get('img'):
+                im = qimg(s.scn['img'])
+                if not im.isNull():
+                    ww = s.scn.get('sz', 1280); hh = ww * im.height() / im.width(); tr = p.worldTransform()
+                    p.drawImage(QRectF(320 - ww / 2, 200 - hh / 2, ww, hh), mip(s.scn['img'], ww * math.hypot(tr.m11(), tr.m12())))
+            return
+        c = {'campo': ('#7ec8f0', '#e6f6ff', '#7bc67b'), 'noite': ('#0a0f26', '#2e3b6e', '#1d2742'),
+             'deserto': ('#f7b267', '#ffe7bd', '#e0b066'), 'cidade': ('#aebccd', '#eef2f7', '#484d58')}[t]
+        gr = QLinearGradient(0, G - 700, 0, G); gr.setColorAt(0, QColor(c[0])); gr.setColorAt(1, QColor(c[1]))
+        p.fillRect(QRectF(x0 - 2, y0 - 2, w + 4, G - y0 + 2), QBrush(gr))
+        fl = lambda a, b: range(math.floor(a) - 1, math.floor(b) + 2)
+        if t == 'campo':
+            for i in fl(x0 / 760, x1 / 760):
+                st(p, '#ffffff', None); cx_, cy_ = i * 760 + rnd(i) * 300, 40 + rnd(i + 5) * 90
+                for dx, dy, rx in ((-40, 6, 38), (0, -8, 50), (44, 6, 36)): p.drawEllipse(QPointF(cx_ + dx, cy_ + dy), rx, 24)
+            for i in fl(x0 / 2400, x1 / 2400): st(p, '#ffd23f', None); circ(p, i * 2400 + 300, 80, 34)
+            for i in fl(x0 / 520, x1 / 520):
+                st(p, '#6ab36a', None); p.drawEllipse(QPointF(i * 520 + rnd(i) * 120, G), 190 + rnd(i + 99) * 90, 55 + rnd(i + 7) * 50)
+        elif t == 'noite':
+            for ix in fl(x0 / 240, x1 / 240):
+                for iy in fl(y0 / 240, G / 240):
+                    for k in range(4):
+                        sx, sy = ix * 240 + rnd(ix * 1009 + iy * 31 + k) * 240, iy * 240 + rnd(ix * 77 + iy * 1013 + k + 50) * 240
+                        if sy < G - 5: st(p, '#ffffff', None); circ(p, sx, sy, 1.5)
+            for i in fl(x0 / 1700, x1 / 1700): st(p, '#f5f3e7', None); circ(p, i * 1700 + 250, 70, 30); st(p, '#2e3b6e', None); circ(p, i * 1700 + 266, 62, 26)
+        elif t == 'deserto':
+            for i in fl(x0 / 2000, x1 / 2000): st(p, '#fff1c1', None); circ(p, i * 2000 + 420, 90, 46)
+            for i in fl(x0 / 480, x1 / 480): st(p, '#d99b4f', None); p.drawEllipse(QPointF(i * 480 + rnd(i) * 140, G), 210 + rnd(i + 3) * 80, 40 + rnd(i + 8) * 45)
+        elif t == 'cidade':
+            for layer, (pitch, col, hmin, hmax) in enumerate(((170, '#b7c3d4', 150, 280), (120, '#8f9db3', 90, 260))):
+                for i in fl(x0 / pitch, x1 / pitch):
+                    bw, bh = 70 + rnd(i * 3 + layer) * 45, hmin + rnd(i * 5 + layer + 11) * (hmax - hmin); bx = i * pitch
+                    st(p, col, None); p.drawRect(QRectF(bx, G - bh, bw, bh))
+                    if layer:
+                        for wy in range(int(G - bh + 12), G - 12, 22):
+                            for wx in range(int(bx + 8), int(bx + bw - 12), 18): st(p, '#ffe08a' if rnd(wx * 7 + wy) > .6 else '#dfe7f2', None); p.drawRect(QRectF(wx, wy, 9, 12))
+        p.fillRect(QRectF(x0 - 2, G, w + 4, y1 - G + 2), QColor(c[2]))
+        if t == 'cidade':
+            st(p, '#e8e8e8', None); i = math.floor(x0 / 80) * 80
+            while i < x1: p.drawRect(QRectF(i, G + 36, 40, 4)); i += 80
+
+    def label(s, p, x, y, text, u):
+        f = QFont(); f.setPixelSize(12); f.setBold(True); w = QFontMetrics(f).horizontalAdvance(text) + 12
+        p.save(); p.translate(x, y); p.scale(u, u); p.setFont(f); st(p, '#ffffff', INK, 1.5); p.drawRoundedRect(QRectF(0, 0, w, 20), 5, 5)
+        p.setPen(QColor(INK)); p.drawText(QRectF(0, 0, w, 20), Qt.AlignmentFlag.AlignCenter, text); p.restore()
+
+    def paint_scene(s, p, cur, handles, sel, drag, frame=None, view=None, gizmo=False):
+        fr = s.frame if frame is None else frame; u = s.pxu if (handles or gizmo) else 1.0
+        x0, y0, x1, y1 = view or s.cam_rect()
+        s.draw_scenario(p, (x0, y0, x1, y1))
+        if s.grid_on:
+            sp = 40
+            while (x1 - x0) / sp > 70 or (y1 - y0) / sp > 70: sp *= 2
+            pen = QPen(QColor(120, 140, 170, 46), 1); pen.setCosmetic(True); p.setPen(pen)
+            i = math.floor(x0 / sp) * sp
+            while i <= x1: p.drawLine(QPointF(i, y0), QPointF(i, y1)); i += sp
+            j = math.floor(y0 / sp) * sp
+            while j <= y1: p.drawLine(QPointF(x0, j), QPointF(x1, j)); j += sp
+        if drag and not drag['bone'] and s.snap.isChecked() and (x1 - x0) / 40 < 60 and (y1 - y0) / 40 < 60:
             st(p, '#ff5d3a', None)
-            for i in range(0, 641, 40):
-                for j in range(0, 401, 40): circ(p, i, j, 2.5)
-        p.setPen(QPen(QColor('#2a9d8f'), 4)); p.drawLine(0, 350, 640, 350)
+            for i in range(math.floor(x0 / 40), math.floor(x1 / 40) + 2):
+                for j in range(math.floor(y0 / 40), math.floor(y1 / 40) + 2): circ(p, i * 40, j * 40, 2.5 * u)
+        if s.scn['tipo'] == 'liso': p.setPen(QPen(QColor('#2a9d8f'), 4)); p.drawLine(QPointF(x0, 350), QPointF(x1, 350))
         for bk in (True, False):
             for ob in s.OB:
                 if (ob['k'] in BK) != bk or ob['id'] not in cur or not s.vis(ob, fr): continue
                 q = cur[ob['id']]; p.save(); p.translate(q['x'], q['y']); p.rotate(rd(q['r'])); p.scale(q['s'], q['s'])
                 st(p); draw_kind(p, s, ob, q); p.restore()
                 if handles and sel == ob['id']:
-                    p.setPen(QPen(QColor('#ff5d3a'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, q['x'], q['y'], 32 * q['s'] + 4)
+                    p.setPen(QPen(QColor('#ff5d3a'), 2.5 * u, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, q['x'], q['y'], 32 * q['s'] + 4 * u)
         if handles:
             for ob in s.OB:
                 if not is_sk(ob['k']) or ob['id'] not in cur or not s.vis(ob, fr): continue
                 q = cur[ob['id']]; o = fk(q, bones_of(ob['k']))
                 for b in bones_of(ob['k']):
                     if len(b) > 4 and b[4]: continue  # partes intocáveis não mostram a bolinha
-                    n = b[0]; x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5); circ(p, x, y, 8)
-                st(p, '#ffb703', INK, 2.5); circ(p, q['x'], q['y'], 9)
+                    n = b[0]; x, y = W(q, o[n]['x1'], o[n]['y1']); st(p, '#ff5d3a', '#ffffff', 2.5 * u); circ(p, x, y, 8 * u)
+                st(p, '#ffb703', INK, 2.5 * u); circ(p, q['x'], q['y'], 9 * u)
             hv = drag if drag and drag.get('bone') else s.hover
             ob = s.ob_of(hv['id']) if hv else None
             if ob and ob['id'] in cur and hv.get('bone'):
                 q = cur[ob['id']]; o = fk(q, bones_of(ob['k'])); x, y = W(q, o[hv['bone']]['x1'], o[hv['bone']]['y1'])
-                st(p, None, '#ffffff', 4); circ(p, x, y, 12); st(p, None, INK, 2); circ(p, x, y, 12)
-                f = QFont(); f.setPixelSize(12); f.setBold(True); p.setFont(f); nm = s.bone_name(ob, hv['bone']); w = QFontMetrics(f).horizontalAdvance(nm) + 12
-                bx = min(max(2, x + 14), 638 - w); by = max(2, y - 30)
-                st(p, '#ffffff', INK, 1.5); p.drawRoundedRect(QRectF(bx, by, w, 20), 5, 5); p.setPen(QColor(INK)); p.drawText(QRectF(bx, by, w, 20), Qt.AlignmentFlag.AlignCenter, nm)
+                st(p, None, '#ffffff', 4 * u); circ(p, x, y, 12 * u); st(p, None, INK, 2 * u); circ(p, x, y, 12 * u)
+                s.label(p, x + 14 * u, y - 30 * u, s.bone_name(ob, hv['bone']), u)
             if drag and drag.get('tgt'):
-                p.setPen(QPen(QColor('#2a9d8f'), 2.5, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, *drag['tgt'], 13)
+                p.setPen(QPen(QColor('#2a9d8f'), 2.5 * u, Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush); circ(p, *drag['tgt'], 13 * u)
+        if gizmo:  # moldura da câmera da animação
+            cx0, cy0, cx1, cy1 = s.cam_rect(); on = s.cam_mode
+            p.setPen(QPen(QColor('#ff5d3a' if on else '#5c6b85'), (3 if on else 2) * u, Qt.PenStyle.SolidLine if on else Qt.PenStyle.DashLine)); p.setBrush(Qt.BrushStyle.NoBrush)
+            p.drawRect(QRectF(cx0, cy0, cx1 - cx0, cy1 - cy0))
+            s.label(p, cx0 + 6 * u, cy0 + 6 * u, '🎥 Câmera da animação' + (' (arraste para mover, roda = zoom)' if on else ''), u)
+            if on: cxm, cym = (cx0 + cx1) / 2, (cy0 + cy1) / 2; p.drawLine(QPointF(cxm - 12 * u, cym), QPointF(cxm + 12 * u, cym)); p.drawLine(QPointF(cxm, cym - 12 * u), QPointF(cxm, cym + 12 * u))
 
     # ---- mouse na cena ----
-    def nearest_handle(s, x, y, r=18):
+    def nearest_handle(s, x, y, r=None):
         """Articulação mais próxima do mouse (a do objeto selecionado tem pequena preferência)."""
-        best, bd = None, r
+        r = 18 * s.pxu if r is None else r; best, bd = None, r
         for ob in s.OB:
             if not is_sk(ob['k']) or ob['id'] not in s.cur or not s.vis(ob): continue
             q = s.cur[ob['id']]; bs = bones_of(ob['k']); o = fk(q, bs)
@@ -574,8 +749,7 @@ class Main(QMainWindow):
             d.pop('tgt', None)
             q['a'][d['bone']] = math.atan2(lx - e['x0'], ly - e['y0']) - o[par]['abs']
         else:
-            q['x'], q['y'] = x + d['off'][0], y + d['off'][1]; s.snap_p(ob, q)
-            q['x'] = max(0, min(640, q['x'])); q['y'] = max(0, min(400, q['y']))
+            q['x'], q['y'] = x + d['off'][0], y + d['off'][1]; s.snap_p(ob, q)   # o mundo não tem limites
 
     def on_release(s): s.set_key(s.frame, s.cur); s.refresh()
 
@@ -637,15 +811,15 @@ class Main(QMainWindow):
     def del_key(s): s.K = [k for k in s.K if k['t'] != s.frame]; s.go(s.frame)
     def set_frames(s, v):
         r = v / s.N; s.N = v
-        for k in s.K: k['t'] = min(v - 1, round(k['t'] * r))
+        for k in s.K + s.CK: k['t'] = min(v - 1, round(k['t'] * r))
         s.go(min(s.frame, v - 1))
     def pick(s, key):
         c = QColorDialog.getColor(QColor(getattr(s, key)), s, 'Escolher cor')
         if c.isValid(): setattr(s, key, c.name()); s.stage.update()
     def toggle_play(s): s.stop() if s.playing else s.play()
     def play(s):
-        if not s.K: return
-        s.playing = True; s.bplay.setText('❚❚ Pausar'); s.frame = 0; s.cur = s.pose_at(0); s.t0 = time.perf_counter(); s.timer.start(16)
+        if not s.K and not s.CK: return
+        s.playing = True; s.bplay.setText('❚❚ Pausar'); s.frame = 0; s.cur = s.pose_at(0); s.cam = s.cam_at(0); s.t0 = time.perf_counter(); s.timer.start(16)
     def stop(s):
         s.playing = False; s.timer.stop(); s.bplay.setText('▶ Reproduzir'); s.stage.update()
     def tick(s):
@@ -653,7 +827,7 @@ class Main(QMainWindow):
         if f >= s.N:
             if s.loop.isChecked(): s.t0 = time.perf_counter(); f = 0
             else: s.stop(); s.go(s.N - 1); return
-        s.frame = f; s.cur = s.pose_at(f); s.busy = True; s.scrub.setValue(f); s.busy = False
+        s.frame = f; s.cur = s.pose_at(f); s.cam = s.cam_at(f); s.busy = True; s.scrub.setValue(f); s.busy = False
         s.info.setText('Quadro %d / %d' % (f + 1, s.N)); s.stage.update(); s.track.update()
 
     def apply_tpl(s, _):
@@ -680,6 +854,7 @@ class Main(QMainWindow):
     def project_dict(s):
         used = {int(o['k'][1:]) for o in s.OB if is_cu(o['k'])}
         return {'v': 1, 'N': s.N, 'fps': s.fps, 'bg': s.bg, 'ch': s.ch, 'uid': s.uid, 'objs': s.OB,
+                'cam': s.CK, 'scn': s.scn, 'grid': s.grid_on,
                 'keys': [{'t': k['t'], 'p': {str(i): q for i, q in k['p'].items()}} for k in s.K], 'chars': [CH[i] for i in used if i in CH]}
 
     def save_project(s, path=None):
@@ -707,10 +882,12 @@ class Main(QMainWindow):
         ids = {o['id'] for o in s.OB}
         s.K = [{'t': k['t'], 'p': {int(i): q for i, q in k['p'].items() if int(i) in ids}} for k in d['keys']]
         s.snf.blockSignals(True); s.snf.setValue(s.N); s.snf.blockSignals(False); s.sfps.setValue(s.fps)
+        s.CK = [{'t': int(k['t']), 'x': float(k['x']), 'y': float(k['y']), 'z': max(.2, min(4.0, float(k['z'])))} for k in d.get('cam', []) if isinstance(k, dict)]
+        s.scn = d.get('scn') or {'tipo': 'liso', 'img': None, 'sz': 1280}; s.grid_on = bool(d.get('grid', True)); s.chk_grid.setChecked(s.grid_on)
         s.sel = None; s.go(0)
 
     def export_mp4(s, path=None, width=1280):
-        if not s.K: QMessageBox.information(s, 'Exportar', 'Crie uma animação antes de exportar.'); return False
+        if not s.K and not s.CK: QMessageBox.information(s, 'Exportar', 'Crie uma animação antes de exportar.'); return False
         path = path or QFileDialog.getSaveFileName(s, 'Exportar vídeo', 'animacao.mp4', 'Vídeo MP4 (*.mp4)')[0]
         if not path: return False
         try:
@@ -726,8 +903,9 @@ class Main(QMainWindow):
             QMessageBox.warning(s, 'Exportar', 'Não foi possível iniciar o conversor de vídeo:\n%s' % ex); return False
         for f in range(s.N):
             im = QImage(Wd, Ht, QImage.Format.Format_RGBA8888_Premultiplied); p = QPainter(im)
-            p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform); p.scale(Wd / 640, Wd / 640)
-            s.paint_scene(p, s.pose_at(f), False, None, None, f); p.end(); pr.stdin.write(bytes(im.constBits()))
+            c = s.cam_at(f); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform); p.scale(Wd / 640, Wd / 640)
+            p.translate(320, 200); p.scale(c['z'], c['z']); p.translate(-c['x'], -c['y'])   # o vídeo mostra o que a câmera enquadra
+            s.paint_scene(p, s.pose_at(f), False, None, None, f, s.cam_rect(c)); p.end(); pr.stdin.write(bytes(im.constBits()))
         pr.stdin.close(); ok = pr.wait() == 0
         if not ok: QMessageBox.warning(s, 'Exportar', 'O conversor de vídeo falhou.')
         return ok
