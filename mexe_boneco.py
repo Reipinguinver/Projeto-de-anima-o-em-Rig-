@@ -1,12 +1,12 @@
 """Mexe-Boneco: editor de animação 2D com bonecos articulados (PySide6)."""
 import sys, os, json, math, base64, copy, time, subprocess
 from PySide6.QtCore import Qt, QPointF, QRectF, QTimer, QSize
-from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics, QTransform, QLinearGradient, QBrush)
+from PySide6.QtGui import (QPainter, QColor, QPen, QPolygonF, QPainterPath, QImage, QFont, QAction, QPalette, QFontMetrics, QTransform, QLinearGradient, QBrush, QPixmap, QIcon)
 from PySide6.QtWidgets import (QApplication, QMainWindow, QWidget, QHBoxLayout, QVBoxLayout, QPushButton, QSlider,
     QLabel, QCheckBox, QComboBox, QSpinBox, QColorDialog, QFileDialog, QDialog, QLineEdit, QListWidget,
-    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox, QMenu, QInputDialog)
+    QScrollArea, QGridLayout, QMessageBox, QSizePolicy, QFrame, QFormLayout, QDoubleSpinBox, QMenu, QInputDialog, QSplitter, QToolButton)
 
-VERSION = "2.2"
+VERSION = "2.3"
 PI = math.pi
 INK = '#14213d'
 rd = math.degrees
@@ -307,7 +307,7 @@ def draw_kind(p, app, ob, q):
 class Stage(QWidget):
     """Palco: mundo sem limites. A visão do usuário (livre) é independente da câmera da animação."""
     def __init__(s, m):
-        super().__init__(); s.m = m; s.setMinimumSize(640, 400); s.drag = None; s.pan = None; s.camd = None
+        super().__init__(); s.m = m; s.setMinimumSize(320, 200); s.drag = None; s.pan = None; s.camd = None
         s.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding); s.setMouseTracking(True)
         s.tr = QTransform(); s.inv = QTransform()
     def fit(s): return min(s.width() / 640, s.height() / 400)
@@ -326,7 +326,7 @@ class Stage(QWidget):
         s.make_tr(); q = s.inv.map(e.position()); return q.x(), q.y()
     def paintEvent(s, e):
         m = s.m; p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform)
-        p.fillRect(s.rect(), QColor('#cfd9e6')); s.make_tr()
+        p.fillRect(s.rect(), QColor('#101114')); s.make_tr()
         if m.thru:
             sc = s.fit(); p.setClipRect(QRectF((s.width() - 640 * sc) / 2, (s.height() - 400 * sc) / 2, 640 * sc, 400 * sc)); view = m.cam_rect()
         else:
@@ -361,34 +361,199 @@ class Stage(QWidget):
         elif not m.thru:                                  # zoom da visão do usuário, em torno do mouse
             wx, wy = s.world(e); pe = e.position(); nz = max(.05, min(8.0, m.vz * f)); m.vz = nz
             m.vx = wx - (pe.x() - s.width() / 2) / nz; m.vy = wy - (pe.y() - s.height() / 2) / nz
-        s.update()
+        m.upd_zoomlab(); s.update()
+
+
+# ================= visual: ícones, tema, seções e linha do tempo =================
+UI_ACC, UI_TXT, UI_MUTE = '#ff7a2f', '#e4e7ec', '#8f96a1'
+QSS = """
+* { font-family: "Segoe UI", "Inter", "Noto Sans", "DejaVu Sans", sans-serif; font-size: 13px; }
+QMainWindow, QDialog { background: #1c1e22; }
+QWidget#panel, QFrame#topbar { background: #24272c; }
+QLabel { background: transparent; }
+QLabel#ph { color: #8f96a1; font-size: 11px; font-weight: 700; letter-spacing: 1px; }
+QLabel#muted { color: #8f96a1; }
+QLabel#title { font-size: 15px; font-weight: 700; padding: 2px 4px 6px 4px; }
+QMenuBar { background: #1c1e22; } QMenuBar::item { padding: 5px 10px; border-radius: 5px; } QMenuBar::item:selected { background: #2d3138; }
+QMenu { background: #2d3138; border: 1px solid #3a3f48; padding: 5px; border-radius: 8px; }
+QMenu::item { padding: 6px 24px 6px 14px; border-radius: 5px; } QMenu::item:selected { background: #ff7a2f; color: #ffffff; }
+QMenu::separator { height: 1px; background: #3a3f48; margin: 5px 8px; }
+QPushButton { background: #2d3138; border: none; border-radius: 7px; padding: 6px 12px; color: #e4e7ec; }
+QPushButton:hover { background: #3a3f48; } QPushButton:pressed { background: #444a55; }
+QPushButton:disabled { color: #6c717a; background: #26292e; }
+QPushButton:checked { background: #ff7a2f; color: #ffffff; }
+QPushButton#go { background: #ff7a2f; color: #ffffff; font-weight: 600; } QPushButton#go:hover { background: #ff8d4a; } QPushButton#go:pressed { background: #e86a22; }
+QPushButton#key { color: #ff9a5c; font-weight: 600; }
+QPushButton#danger { background: #3a2427; color: #ff8585; } QPushButton#danger:hover { background: #4b2c30; }
+QPushButton#ic { padding: 4px; min-width: 30px; max-width: 30px; min-height: 30px; max-height: 30px; background: transparent; }
+QPushButton#ic:hover { background: #3a3f48; } QPushButton#ic:checked { background: #ff7a2f; }
+QPushButton#sec { background: transparent; text-align: left; color: #8f96a1; font-size: 11px; font-weight: 700; padding: 8px 4px; border-radius: 5px; }
+QPushButton#sec:hover { color: #e4e7ec; } QPushButton#sec:checked { background: transparent; color: #aab0ba; }
+QToolButton#lib { background: #2d3138; border: none; border-radius: 9px; color: #c9ced6; font-size: 11px; padding: 6px 2px 4px 2px; }
+QToolButton#lib:hover { background: #3a3f48; color: #ffffff; } QToolButton#lib:pressed { background: #ff7a2f; }
+QToolButton#mini { background: #1c1e22; border-radius: 6px; border: none; } QToolButton#mini:hover { background: #ff7a2f; }
+QLineEdit { background: #17181b; border: 1px solid #32363d; border-radius: 6px; padding: 5px 8px; selection-background-color: #ff7a2f; }
+QLineEdit:focus { border: 1px solid #ff7a2f; }
+QListWidget { background: #17181b; border: 1px solid #32363d; border-radius: 8px; padding: 3px; outline: 0; }
+QListWidget::item { padding: 3px 6px; border-radius: 4px; } QListWidget::item:selected { background: #ff7a2f; color: #ffffff; }
+QScrollArea { border: none; background: transparent; } QScrollArea > QWidget > QWidget { background: transparent; }
+QScrollBar:vertical { width: 10px; background: transparent; margin: 0; } QScrollBar::handle:vertical { background: #3a3f48; border-radius: 4px; min-height: 28px; margin: 2px; }
+QScrollBar::handle:vertical:hover { background: #4b525d; } QScrollBar::add-line, QScrollBar::sub-line { height: 0; width: 0; }
+QScrollBar:horizontal { height: 10px; background: transparent; } QScrollBar::handle:horizontal { background: #3a3f48; border-radius: 4px; min-width: 28px; margin: 2px; }
+QSplitter::handle { background: #15161a; } QSplitter::handle:hover { background: #ff7a2f; }
+QFrame#vl { background: #3a3f48; max-width: 1px; min-width: 1px; }
+QToolTip { background: #2d3138; color: #e4e7ec; border: 1px solid #3a3f48; padding: 4px 6px; border-radius: 4px; }
+QCheckBox { spacing: 8px; }
+QPushButton { min-height: 20px; } QSpinBox, QDoubleSpinBox, QComboBox { min-height: 24px; } QLineEdit { min-height: 22px; }
+QPushButton#ic { min-height: 30px; }
+"""
+
+
+def draw_icon(p, n):
+    """Ícones de traço simples (24x24), todos no mesmo estilo."""
+    L = lambda a, b, c, d: p.drawLine(QPointF(a, b), QPointF(c, d))
+    C_ = lambda x, y, r: p.drawEllipse(QPointF(x, y), r, r)
+    R_ = lambda x, y, w, h, r=3: p.drawRoundedRect(QRectF(x, y, w, h), r, r)
+    def path(*pts, close=False, fill=False):
+        pp = QPainterPath(QPointF(*pts[0]))
+        for q in pts[1:]: pp.lineTo(QPointF(*q))
+        if close: pp.closeSubpath()
+        if not fill: p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawPath(pp)
+    if n == 'boneco': C_(12, 6, 3); L(12, 9, 12, 16); L(6.5, 11.5, 17.5, 11.5); L(12, 16, 8, 21); L(12, 16, 16, 21)
+    elif n == 'user_plus': C_(10, 7, 3.2); L(10, 10.5, 10, 17); L(5, 12.5, 15, 12.5); L(10, 17, 6.5, 21); L(10, 17, 13.5, 21); L(19, 4, 19, 10); L(16, 7, 22, 7)
+    elif n == 'gato': path((5, 20), (5, 9), (8, 4), (11, 8), (13, 8), (16, 4), (19, 9), (19, 20), close=True); C_(9.5, 13, .5); C_(14.5, 13, .5)
+    elif n == 'bola': C_(12, 12, 8); L(4, 12, 20, 12); pp = QPainterPath(QPointF(12, 4)); pp.quadTo(17, 12, 12, 20); p.drawPath(pp)
+    elif n == 'caixa': R_(4, 6, 16, 14, 2); L(4, 11, 20, 11); L(12, 6, 12, 11)
+    elif n == 'arvore': C_(12, 9, 5.5); L(12, 14.5, 12, 21); L(8.5, 21, 15.5, 21)
+    elif n == 'casa': path((4, 11), (12, 4), (20, 11)); R_(6, 11, 12, 9, 1); R_(10.5, 14, 3, 6, .6)
+    elif n == 'sol':
+        C_(12, 12, 3.8)
+        for i in range(8): a = i * PI / 4; L(12 + math.cos(a) * 6.5, 12 + math.sin(a) * 6.5, 12 + math.cos(a) * 9.5, 12 + math.sin(a) * 9.5)
+    elif n == 'nuvem':
+        pp = QPainterPath(); pp.addEllipse(QPointF(8, 14), 3.8, 3.8); pp.addEllipse(QPointF(13, 11), 4.8, 4.8); pp.addEllipse(QPointF(17, 14.5), 3.5, 3.5); pp.addRect(QRectF(8, 14, 9, 4.3))
+        p.setBrush(Qt.BrushStyle.NoBrush); p.drawPath(pp.simplified())
+    elif n == 'estrela': path(*[(12 + math.cos(-PI / 2 + i * PI / 5) * (9.5 if i % 2 == 0 else 4.2), 12.5 + math.sin(-PI / 2 + i * PI / 5) * (9.5 if i % 2 == 0 else 4.2)) for i in range(10)], close=True)
+    elif n == 'coracao': pp = QPainterPath(QPointF(12, 20)); pp.cubicTo(2, 13, 4.5, 5, 12, 9.5); pp.cubicTo(19.5, 5, 22, 13, 12, 20); p.drawPath(pp)
+    elif n == 'balao': R_(3, 5, 18, 12, 4); path((8, 17), (7, 21), (12, 17))
+    elif n == 'plus': L(12, 5, 12, 19); L(5, 12, 19, 12)
+    elif n == 'camera': R_(3, 7, 13, 11, 2.5); path((16, 11), (21, 8), (21, 17), (16, 14), close=True)
+    elif n == 'eye': pp = QPainterPath(QPointF(2, 12)); pp.quadTo(12, 2, 22, 12); pp.quadTo(12, 22, 2, 12); p.drawPath(pp); C_(12, 12, 3)
+    elif n == 'center': C_(12, 12, 5.5); L(12, 2.5, 12, 6.5); L(12, 17.5, 12, 21.5); L(2.5, 12, 6.5, 12); L(17.5, 12, 21.5, 12)
+    elif n == 'grid':
+        R_(4, 4, 16, 16, 2)
+        for k in (9.3, 14.7): L(k, 4, k, 20); L(4, k, 20, k)
+    elif n == 'play': path((8, 5), (19, 12), (8, 19), close=True, fill=True)
+    elif n == 'pause': p.drawRect(QRectF(7, 5, 3.6, 14)); p.drawRect(QRectF(13.4, 5, 3.6, 14))
+    elif n == 'first': L(6, 5, 6, 19); path((19, 5), (9, 12), (19, 19), close=True, fill=True)
+    elif n == 'loop': p.setBrush(Qt.BrushStyle.NoBrush); R_(4, 7, 16, 10, 5); p.setBrush(p.pen().color()); path((15.5, 3.5), (19, 7), (15.5, 10.5), close=True, fill=True)
+    elif n == 'key': path((12, 4), (20, 12), (12, 20), (4, 12), close=True)
+    elif n == 'trash': L(5, 7, 19, 7); R_(7, 7, 10, 13, 2); L(10, 4, 14, 4); L(10, 11, 10, 16); L(14, 11, 14, 16)
+    elif n == 'panel_l': R_(3, 5, 18, 14, 2.5); L(9, 5, 9, 19)
+    elif n == 'panel_r': R_(3, 5, 18, 14, 2.5); L(15, 5, 15, 19)
+    elif n == 'edit': path((5, 19), (6, 14.5), (16, 4.5), (19.5, 8), (9.5, 18), close=True)
+    elif n == 'zin': C_(11, 11, 6); L(16, 16, 20, 20); L(8, 11, 14, 11); L(11, 8, 11, 14)
+    elif n == 'zout': C_(11, 11, 6); L(16, 16, 20, 20); L(8, 11, 14, 11)
+    elif n == 'cd': path((7, 10), (12, 15), (17, 10))
+    elif n == 'cr': path((10, 7), (15, 12), (10, 17))
+    elif n == 'scene': path((3, 19), (9, 9), (13, 15), (16, 11), (21, 19), close=True); C_(17, 6, 2)
+    else: C_(12, 12, 8)
+
+
+_IC = {}
+def icon(name, col='#c3c8d0', on='#ffffff'):
+    k = (name, col, on)
+    if k not in _IC:
+        ic = QIcon()
+        for c, state in ((col, QIcon.State.Off), (on, QIcon.State.On)):
+            pm = QPixmap(48, 48); pm.fill(Qt.GlobalColor.transparent); pm.setDevicePixelRatio(2)
+            p = QPainter(pm); p.setRenderHint(RH.Antialiasing); p.setPen(QPen(QColor(c), 1.8, *PEN)); p.setBrush(QColor(c) if name in ('play', 'pause', 'first', 'loop') else Qt.BrushStyle.NoBrush)
+            draw_icon(p, name); p.end(); ic.addPixmap(pm, QIcon.Mode.Normal, state)
+        _IC[k] = ic
+    return _IC[k]
+
+
+class Section(QWidget):
+    """Seção que se expande e recolhe (usada na biblioteca e nas propriedades)."""
+    def __init__(s, title, expanded=True):
+        super().__init__(); v = QVBoxLayout(s); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
+        s.head = QPushButton(title.upper()); s.head.setObjectName('sec'); s.head.setCheckable(True); v.addWidget(s.head)
+        s.body = QWidget(); s.lay = QVBoxLayout(s.body); s.lay.setContentsMargins(4, 2, 4, 10); s.lay.setSpacing(7); v.addWidget(s.body)
+        s.head.toggled.connect(s.set_open); s.head.setChecked(expanded); s.set_open(expanded)
+    def set_open(s, on): s.body.setVisible(on); s.head.setIcon(icon('cd' if on else 'cr', UI_MUTE, UI_MUTE))
 
 
 class Track(QWidget):
-    def __init__(s, m): super().__init__(); s.m = m; s.setFixedHeight(54)
-    def pos(s, t): return 10 + t / max(1, s.m.N - 1) * (s.width() - 20)
-    def paintEvent(s, e):
-        p = QPainter(s); ob = s.m.ob_of(s.m.sel)
-        if ob:  # barra verde: período em que o objeto selecionado existe
-            x0 = s.pos(ob.get('f0', 0)); x1 = s.pos(s.m.N - 1 if ob.get('f1') is None else ob['f1'])
-            p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(42, 157, 143, 170)); p.drawRoundedRect(QRectF(x0 - 4, 27, x1 - x0 + 8, 7), 3, 3)
+    """Timeline: uma trilha para a câmera e uma para cada objeto, com régua e cabeça de reprodução."""
+    LW, RULER, RH = 160, 28, 26
+    def __init__(s, m): super().__init__(); s.m = m; s.scrub = False; s.setMinimumHeight(60)
+    def rows(s): return [None] + list(s.m.OB)           # None = câmera da animação
+    def sync(s): s.setMinimumHeight(s.RULER + s.RH * len(s.rows()) + 8)
+    def x0(s): return s.LW + 14
+    def x1(s): return max(s.x0() + 20, s.width() - 18)
+    def pos(s, t): return s.x0() + t / max(1, s.m.N - 1) * (s.x1() - s.x0())
+    def frame_at(s, x): return max(0, min(s.m.N - 1, round((x - s.x0()) / max(1, s.x1() - s.x0()) * (s.m.N - 1))))
+    def obj_keys(s, ob):
+        """Quadros em que o objeto realmente mudou (os que aparecem como losangos na trilha dele)."""
+        i, prev, out = ob['id'], ob['b'], []
         for k in s.m.K:
-            x = s.pos(k['t']); on = k['t'] == s.m.frame
-            p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#ffb703')); p.drawRoundedRect(QRectF(x - 8, 2, 16, 22), 5, 5)
-        p.setPen(QColor('#3a86ff')); p.drawText(QRectF(0, 36, 14, 16), Qt.AlignmentFlag.AlignCenter, '🎥')
-        for k in s.m.CK:  # quadros-chave da câmera da animação (linha de baixo)
-            x = s.pos(k['t']); on = k['t'] == s.m.frame
-            p.setPen(QPen(QColor(INK), 2)); p.setBrush(QColor('#ff5d3a' if on else '#3a86ff')); p.drawRoundedRect(QRectF(x - 6, 38, 12, 13), 4, 4)
+            if i in k['p'] and k['t'] >= ob.get('f0', 0):
+                if k['p'][i] != prev: out.append(k['t'])
+                prev = k['p'][i]
+        return out
+    def diamond(s, p, x, y, r, col):
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(col)); p.drawPolygon(QPolygonF([QPointF(x, y - r), QPointF(x + r, y), QPointF(x, y + r), QPointF(x - r, y)]))
+    def paintEvent(s, e):
+        m = s.m; p = QPainter(s); p.setRenderHints(RH.Antialiasing | RH.SmoothPixmapTransform)
+        p.fillRect(s.rect(), QColor('#1c1e22')); p.fillRect(QRectF(0, 0, s.LW, s.height()), QColor('#202328'))
+        x0, x1 = s.x0(), s.x1(); N = m.N; step = 100
+        for st_ in (1, 2, 5, 10, 20, 50):
+            if (x1 - x0) / max(1, N - 1) * st_ >= 34: step = st_; break
+        f = QFont(); f.setPixelSize(10); p.setFont(f)
+        for t in list(range(0, N, step)) + ([N - 1] if (N - 1) % step else []):
+            x = s.pos(t); p.setPen(QColor('#4a5059')); p.drawLine(QPointF(x, s.RULER - 8), QPointF(x, s.RULER)); p.setPen(QColor(UI_MUTE))
+            p.drawText(QRectF(x - 18, 3, 36, 14), Qt.AlignmentFlag.AlignCenter, str(t + 1))
+        p.setPen(QPen(QColor(UI_ACC), 2)); p.drawLine(QPointF(x0, s.RULER - 1), QPointF(x1, s.RULER - 1))   # duração da animação
+        for i, r in enumerate(s.rows()):
+            y = s.RULER + i * s.RH; sel = r is not None and r['id'] == m.sel
+            if i % 2: p.fillRect(QRectF(s.LW, y, s.width() - s.LW, s.RH), QColor('#1f2126'))
+            if sel: p.fillRect(QRectF(0, y, s.width(), s.RH), QColor(255, 122, 47, 34))
+            if r is None: nm, ic, keys, col = 'Câmera', 'camera', [k['t'] for k in m.CK], '#4c9aff'
+            else:
+                nm, ic, keys, col = kind_name(r['k']), ('boneco' if is_cu(r['k']) else r['k']), s.obj_keys(r), UI_ACC
+                a, b = s.pos(r.get('f0', 0)), s.pos(m.N - 1 if r.get('f1') is None else r['f1'])
+                p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(255, 122, 47, 70 if sel else 38)); p.drawRoundedRect(QRectF(a - 4, y + 8, b - a + 8, 10), 4, 4)
+            p.drawPixmap(10, y + 6, icon(ic, '#c3c8d0').pixmap(14, 14))
+            p.setPen(QColor(UI_TXT if sel else '#b4bac4')); p.setFont(QFont(p.font().family(), 9)); p.drawText(QRectF(32, y, s.LW - 58, s.RH), Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, p.fontMetrics().elidedText(nm, Qt.TextElideMode.ElideRight, s.LW - 58))
+            if len(keys) >= 2: p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(col)); p.drawEllipse(QPointF(s.LW - 12, y + s.RH / 2), 3, 3)   # objeto animado
+            for t in keys: s.diamond(p, s.pos(t), y + s.RH / 2, 6, '#ffffff' if t == m.frame else col)
+        x = s.pos(m.frame); p.setPen(QPen(QColor(UI_ACC), 2)); p.drawLine(QPointF(x, 0), QPointF(x, s.height()))
+        p.setPen(Qt.PenStyle.NoPen); p.setBrush(QColor(UI_ACC)); p.drawRoundedRect(QRectF(x - 16, 2, 32, 16), 5, 5)
+        p.setPen(QColor('#ffffff')); f.setBold(True); p.setFont(f); p.drawText(QRectF(x - 16, 2, 32, 16), Qt.AlignmentFlag.AlignCenter, str(m.frame + 1))
+    def row_at(s, y):
+        i = int((y - s.RULER) // s.RH); return i if y >= s.RULER and 0 <= i < len(s.rows()) else None
     def mousePressEvent(s, e):
-        ks = s.m.CK if e.position().y() > 35 else s.m.K
-        for k in ks:
-            if abs(e.position().x() - s.pos(k['t'])) < 10: s.m.go(k['t']); return
+        x, y = e.position().x(), e.position().y(); m = s.m; i = s.row_at(y)
+        if i is not None and x < s.LW:
+            r = s.rows()[i]
+            if r is not None: m.sel = r['id']; m.refresh()
+            return
+        if i is not None:
+            r = s.rows()[i]
+            for t in ([k['t'] for k in m.CK] if r is None else s.obj_keys(r)):
+                if abs(x - s.pos(t)) < 8:
+                    if r is not None: m.sel = r['id']
+                    m.go(t); return
+        if x >= s.LW: s.scrub = True; m.on_scrub(s.frame_at(x))
+    def mouseMoveEvent(s, e):
+        if s.scrub: s.m.on_scrub(s.frame_at(e.position().x()))
+    def mouseReleaseEvent(s, e): s.scrub = False
 
 
 # ---------------- janela principal ----------------
 class Main(QMainWindow):
     def __init__(s):
-        super().__init__(); s.setWindowTitle('Mexe-Boneco %s' % VERSION); s.resize(1180, 760)
+        super().__init__(); s.setWindowTitle('Penguin Animator %s' % VERSION); s.resize(1360, 860)
         s.OB, s.uid, s.sel, s.K, s.cur = [], 1, None, [], {}
         s.N, s.fps, s.frame, s.playing, s.t0 = 48, 12, 0, False, 0.0
         s.bg, s.ch, s.busy, s.hover = '#ffffff', '#14213d', False, None
@@ -400,67 +565,161 @@ class Main(QMainWindow):
 
     # ---- interface ----
     def build_ui(s):
-        c = QWidget(); s.setCentralWidget(c); h = QHBoxLayout(c)
-        side = QWidget(); side.setFixedWidth(232); sv = QVBoxLayout(side); sv.setContentsMargins(0, 0, 0, 0)
-        t = QLabel('<b>Objetos</b>'); sv.addWidget(t)
-        b = QPushButton('🎨 Criar personagem'); b.setObjectName('key'); b.clicked.connect(lambda: s.open_editor(None)); sv.addWidget(b)
-        s.snap = QCheckBox('Ímã: encaixar no ponto mais próximo'); s.snap.setChecked(True); sv.addWidget(s.snap)
-        s.ik = QCheckBox('Cinemática inversa'); s.ik.setChecked(True)
-        s.ik.setToolTip('Ao arrastar a ponta de um membro, os ossos anteriores acompanham o movimento.'); sv.addWidget(s.ik)
-        rr = QHBoxLayout(); rr.addWidget(QLabel('Ossos afetados')); s.ik_n = QSpinBox(); s.ik_n.setRange(2, 5); s.ik_n.setValue(2)
-        rr.addWidget(s.ik_n); rr.addStretch(); sv.addLayout(rr)
-        hint = QLabel('Segure Shift ao arrastar para alternar entre cinemática inversa e girar só o osso.'); hint.setWordWrap(True); sv.addWidget(hint)
-        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff); s.libw = QWidget(); s.lib = QGridLayout(s.libw); sc.setWidget(s.libw); sv.addWidget(sc, 1)
-        s.selp = QFrame(); s.selp.setFrameShape(QFrame.Shape.StyledPanel); sl = QVBoxLayout(s.selp)
-        s.sn = QLabel(); sl.addWidget(s.sn)
-        s.sz = s.slider(40, 500, 100, s.on_size); s.rt = s.slider(-180, 180, 0, s.on_rot)
-        sl.addWidget(QLabel('Tamanho')); sl.addWidget(s.sz); sl.addWidget(QLabel('Giro')); sl.addWidget(s.rt)
-        s.tx = QLineEdit(); s.tx.setMaxLength(24); s.tx.textChanged.connect(s.on_text); sl.addWidget(s.tx)
-        sl.addWidget(QLabel('Aparece no quadro')); s.sp0 = QSpinBox(); s.sp0.setRange(1, 240); s.sp0.valueChanged.connect(s.on_life); sl.addWidget(s.sp0)
-        sl.addWidget(QLabel('Visível até o quadro')); s.sp1 = QSpinBox(); s.sp1.setRange(0, 240); s.sp1.setSpecialValueText('até o fim'); s.sp1.valueChanged.connect(s.on_life); sl.addWidget(s.sp1)
-        for txt, st_ in (('Aparecer a partir daqui', True), ('Sumir a partir daqui', False)):
-            bt = QPushButton(txt); bt.clicked.connect(lambda _=0, v=st_: s.life_here(v)); sl.addWidget(bt)
-        s.bed = QPushButton('✎ Editar personagem'); s.bed.clicked.connect(s.edit_sel); sl.addWidget(s.bed)
-        d = QPushButton('Remover da cena'); d.clicked.connect(s.ask_remove); sl.addWidget(d)
-        sv.addWidget(s.selp); h.addWidget(side)
-        col = QVBoxLayout(); h.addLayout(col, 1)
-        tb = QHBoxLayout(); col.addLayout(tb)
-        s.bcam = QPushButton('🎥 Câmera'); s.bcam.setCheckable(True); s.bcam.setToolTip('Editar a câmera da animação: arraste para mover e use a roda do mouse para o zoom'); s.bcam.toggled.connect(s.set_cam_mode); tb.addWidget(s.bcam)
-        s.bthru = QPushButton('👁 Ver pela câmera'); s.bthru.setCheckable(True); s.bthru.setToolTip('Mostra exatamente o que o vídeo exibirá'); s.bthru.toggled.connect(s.set_thru); tb.addWidget(s.bthru)
-        tb.addWidget(QLabel('Zoom da câmera')); s.czoom = s.slider(20, 400, 100, s.on_czoom); s.czoom.setFixedWidth(110); tb.addWidget(s.czoom)
-        for txt, fn in (('+ Quadro-chave da câmera', s.cam_key_here), ('Remover', s.cam_key_del)):
-            bb = QPushButton(txt); bb.clicked.connect(fn); tb.addWidget(bb)
-        s.bscn = QPushButton('🏞 Cenário'); mn = QMenu(s)
+        c = QWidget(); s.setCentralWidget(c); root = QVBoxLayout(c); root.setContentsMargins(0, 0, 0, 0)
+        s.scrub = s.slider(0, 47, 0, s.on_scrub)   # interno: a linha do tempo é quem controla o quadro atual
+        s.pw = {'left': 232, 'right': 290, 'tl': 230}; s._laid = False
+        s.left, s.center, s.right, s.bottom = s.build_left(), s.build_center(), s.build_right(), s.build_timeline()
+        s.hsplit = QSplitter(Qt.Orientation.Horizontal)
+        for w in (s.left, s.center, s.right): s.hsplit.addWidget(w)
+        s.hsplit.setStretchFactor(0, 0); s.hsplit.setStretchFactor(1, 1); s.hsplit.setStretchFactor(2, 0); s.hsplit.setCollapsible(1, False)
+        s.vsplit = QSplitter(Qt.Orientation.Vertical); s.vsplit.addWidget(s.hsplit); s.vsplit.addWidget(s.bottom)
+        s.vsplit.setStretchFactor(0, 1); s.vsplit.setStretchFactor(1, 0); s.vsplit.setCollapsible(0, False); root.addWidget(s.vsplit)
+        for sp in (s.hsplit, s.vsplit): sp.setHandleWidth(5); sp.splitterMoved.connect(lambda *_: s.sync_panels())
+
+    # -- peças reutilizáveis da interface --
+    def ibtn(s, name, tip, fn=None, checkable=False):
+        b = QPushButton(); b.setObjectName('ic'); b.setIcon(icon(name)); b.setIconSize(QSize(20, 20)); b.setToolTip(tip); b.setCheckable(checkable)
+        if fn: (b.toggled if checkable else b.clicked).connect(fn)
+        return b
+    def tbtn(s, name, text, tip, checkable=False):
+        b = QPushButton(' ' + text); b.setIcon(icon(name)); b.setIconSize(QSize(18, 18)); b.setToolTip(tip); b.setCheckable(checkable); return b
+    def vline(s): f = QFrame(); f.setObjectName('vl'); f.setFixedHeight(20); return f
+    def frow(s, label, *ws):
+        w = QWidget(); h = QHBoxLayout(w); h.setContentsMargins(0, 0, 0, 0); h.setSpacing(8); l = QLabel(label); l.setObjectName('muted'); l.setFixedWidth(120); h.addWidget(l)
+        for i, x in enumerate(ws): h.addWidget(x, 1 if i == 0 else 0)
+        return w
+    def slider_row(s, lo, hi, v, cb, suf=''):
+        sl = s.slider(lo, hi, v, cb); sp = QSpinBox(); sp.setRange(lo, hi); sp.setValue(v); sp.setSuffix(suf); sp.setFixedWidth(74)
+        sl.valueChanged.connect(lambda x: (sp.blockSignals(True), sp.setValue(x), sp.blockSignals(False))); sp.valueChanged.connect(sl.setValue); return sl, sp
+
+    def build_left(s):
+        w = QWidget(); w.setObjectName('panel'); w.setMinimumWidth(200); v = QVBoxLayout(w); v.setContentsMargins(10, 8, 10, 8); v.setSpacing(8)
+        hd = QHBoxLayout(); lab = QLabel('BIBLIOTECA'); lab.setObjectName('ph'); hd.addWidget(lab); hd.addStretch()
+        hd.addWidget(s.ibtn('panel_l', 'Recolher a biblioteca', lambda: s.set_panel('left', False))); v.addLayout(hd)
+        s.bnew = QPushButton(' Criar personagem'); s.bnew.setObjectName('go'); s.bnew.setIcon(icon('user_plus', '#ffffff')); s.bnew.setIconSize(QSize(20, 20))
+        s.bnew.clicked.connect(lambda: s.open_editor(None)); v.addWidget(s.bnew)
+        s.search = QLineEdit(); s.search.setPlaceholderText('Buscar objeto…'); s.search.setClearButtonEnabled(True); s.search.textChanged.connect(s.filter_lib); v.addWidget(s.search)
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        s.libw = QWidget(); s.lib = QVBoxLayout(s.libw); s.lib.setContentsMargins(0, 0, 4, 0); s.lib.setSpacing(2); sc.setWidget(s.libw); v.addWidget(sc, 1)
+        return w
+
+    def build_center(s):
+        w = QWidget(); v = QVBoxLayout(w); v.setContentsMargins(0, 0, 0, 0); v.setSpacing(0)
+        bar = QFrame(); bar.setObjectName('topbar'); bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed); tb = QHBoxLayout(bar); tb.setContentsMargins(8, 6, 8, 6); tb.setSpacing(4)
+        s.btn_left = s.ibtn('panel_l', 'Mostrar ou ocultar a biblioteca', lambda on: s.set_panel('left', on), True); tb.addWidget(s.btn_left); tb.addWidget(s.vline())
+        s.bcam = s.tbtn('camera', 'Câmera', 'Editar a câmera da animação: arraste para mover e use a roda do mouse para o zoom', True); s.bcam.toggled.connect(s.set_cam_mode); tb.addWidget(s.bcam)
+        s.bthru = s.tbtn('eye', 'Prévia', 'Ver pela câmera: mostra exatamente o que o vídeo exibirá', True); s.bthru.toggled.connect(s.set_thru); tb.addWidget(s.bthru)
+        s.czoom = s.slider(20, 400, 100, s.on_czoom); s.czoom.setFixedWidth(80); s.czoom.setToolTip('Zoom da câmera da animação'); tb.addWidget(s.czoom)
+        tb.addWidget(s.ibtn('key', 'Adicionar quadro-chave da câmera neste quadro', s.cam_key_here)); tb.addWidget(s.ibtn('trash', 'Remover o quadro-chave da câmera deste quadro', s.cam_key_del))
+        tb.addWidget(s.vline())
+        s.bscn = s.tbtn('scene', 'Cenário', 'Escolher o cenário do palco'); mn = QMenu(s)
         for nm, tp in (('Liso (cor de fundo)', 'liso'), ('Campo', 'campo'), ('Noite', 'noite'), ('Deserto', 'deserto'), ('Cidade', 'cidade')):
             mn.addAction(nm).triggered.connect(lambda _=0, t=tp: s.set_scn(t))
         mn.addSeparator(); mn.addAction('Imagem do computador…').triggered.connect(lambda: s.scn_image()); mn.addAction('Largura da imagem…').triggered.connect(lambda: s.scn_width())
-        s.bscn.setMenu(mn); tb.addWidget(s.bscn)
-        bc = QPushButton('Centralizar visão'); bc.clicked.connect(s.center_view); tb.addWidget(bc)
-        s.chk_grid = QCheckBox('Grade'); s.chk_grid.setChecked(True); s.chk_grid.toggled.connect(lambda v: (setattr(s, 'grid_on', v), s.stage.update())); tb.addWidget(s.chk_grid)
-        tb.addStretch()
-        s.stage = Stage(s); col.addWidget(s.stage, 1)
-        s.track = Track(s); col.addWidget(s.track)
-        s.scrub = s.slider(0, 47, 0, s.on_scrub); col.addWidget(s.scrub)
-        s.info = QLabel(); col.addWidget(s.info)
-        r1 = QHBoxLayout(); col.addLayout(r1)
-        s.bplay = QPushButton('▶ Reproduzir'); s.bplay.setObjectName('go'); s.bplay.clicked.connect(s.toggle_play); r1.addWidget(s.bplay)
-        s.loop = QCheckBox('Repetir'); s.loop.setChecked(True); r1.addWidget(s.loop)
-        for txt, fn, nm in (('+ Quadro-chave', s.add_key, 'key'), ('Remover quadro-chave', s.del_key, ''), ('Limpar tudo', s.new_scene, '')):
-            bb = QPushButton(txt); bb.setObjectName(nm); bb.clicked.connect(fn); r1.addWidget(bb)
-        r1.addStretch()
-        r2 = QHBoxLayout(); col.addLayout(r2)
-        r2.addWidget(QLabel('Modelo do boneco')); s.tpl = QComboBox(); s.tpl.addItem('Escolher…', ''); [s.tpl.addItem(a, b) for a, b in (('Andar', 'walk'), ('Acenar', 'wave'), ('Pular', 'jump'))]
-        s.tpl.activated.connect(s.apply_tpl); r2.addWidget(s.tpl)
-        r2.addWidget(QLabel('Suavização')); s.ease = QComboBox(); [s.ease.addItem(a, b) for a, b in (('Linear', 'lin'), ('Suave', 'io'), ('Quique', 'bounce'))]
-        s.ease.setCurrentIndex(1); s.ease.currentIndexChanged.connect(lambda: s.go(s.frame)); r2.addWidget(s.ease)
-        r2.addWidget(QLabel('FPS')); s.sfps = QSpinBox(); s.sfps.setRange(4, 30); s.sfps.setValue(12); s.sfps.valueChanged.connect(lambda v: setattr(s, 'fps', v)); r2.addWidget(s.sfps)
-        r2.addWidget(QLabel('Quadros')); s.snf = QSpinBox(); s.snf.setRange(8, 240); s.snf.setValue(48); s.snf.valueChanged.connect(s.set_frames); r2.addWidget(s.snf)
+        s.scn_menu = mn; s.bscn.setMenu(mn); tb.addWidget(s.bscn); tb.addStretch(1)
+        tb.addWidget(s.ibtn('zout', 'Afastar a visão (zoom)', lambda: s.zoom_view(1 / 1.25)))
+        s.zlab = QLabel('100%'); s.zlab.setObjectName('muted'); s.zlab.setFixedWidth(46); s.zlab.setAlignment(Qt.AlignmentFlag.AlignCenter); tb.addWidget(s.zlab)
+        tb.addWidget(s.ibtn('zin', 'Aproximar a visão (zoom)', lambda: s.zoom_view(1.25)))
+        tb.addWidget(s.ibtn('center', 'Centralizar a visão', s.center_view))
+        s.chk_grid = s.ibtn('grid', 'Mostrar ou ocultar a grade', lambda v: (setattr(s, 'grid_on', v), s.stage.update()), True); s.chk_grid.blockSignals(True); s.chk_grid.setChecked(True); s.chk_grid.blockSignals(False); tb.addWidget(s.chk_grid)
+        tb.addWidget(s.vline()); s.btn_right = s.ibtn('panel_r', 'Mostrar ou ocultar as propriedades', lambda on: s.set_panel('right', on), True); tb.addWidget(s.btn_right)
+        v.addWidget(bar); s.stage = Stage(s); v.addWidget(s.stage, 1); return w
+
+    def build_right(s):
+        w = QWidget(); w.setObjectName('panel'); w.setMinimumWidth(240); o = QVBoxLayout(w); o.setContentsMargins(10, 8, 10, 8); o.setSpacing(8)
+        hd = QHBoxLayout(); lab = QLabel('PROPRIEDADES'); lab.setObjectName('ph'); hd.addWidget(lab); hd.addStretch()
+        hd.addWidget(s.ibtn('panel_r', 'Recolher as propriedades', lambda: s.set_panel('right', False))); o.addLayout(hd)
+        sc = QScrollArea(); sc.setWidgetResizable(True); sc.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        inner = QWidget(); iv = QVBoxLayout(inner); iv.setContentsMargins(0, 0, 4, 0); iv.setSpacing(2); sc.setWidget(inner); o.addWidget(sc, 1)
+        s.nosel = QLabel('Nenhum objeto selecionado.\nClique em um objeto na cena\nou adicione um pela biblioteca.'); s.nosel.setObjectName('muted'); s.nosel.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        s.nosel.setContentsMargins(0, 14, 0, 14); iv.addWidget(s.nosel)
+        s.selp = QWidget(); sl = QVBoxLayout(s.selp); sl.setContentsMargins(0, 0, 0, 0); sl.setSpacing(2); s.sn = QLabel(); s.sn.setObjectName('title'); sl.addWidget(s.sn)
+        t = Section('Transformar'); s.px, s.py = QDoubleSpinBox(), QDoubleSpinBox()
+        for sp in (s.px, s.py): sp.setRange(-100000, 100000); sp.setDecimals(1); sp.setSingleStep(1)
+        s.px.valueChanged.connect(lambda v: s.on_pos('x', v)); s.py.valueChanged.connect(lambda v: s.on_pos('y', v))
+        s.sz, s.sz_n = s.slider_row(40, 500, 100, s.on_size, '%'); s.rt, s.rt_n = s.slider_row(-180, 180, 0, s.on_rot, '°')
+        for lab_, ws in (('Posição X', (s.px,)), ('Posição Y', (s.py,)), ('Tamanho', (s.sz, s.sz_n)), ('Giro', (s.rt, s.rt_n))): t.lay.addWidget(s.frow(lab_, *ws))
+        sl.addWidget(t)
+        tm = Section('Tempo'); s.sp0 = QSpinBox(); s.sp0.setRange(1, 240); s.sp0.valueChanged.connect(s.on_life)
+        s.sp1 = QSpinBox(); s.sp1.setRange(0, 240); s.sp1.setSpecialValueText('até o fim'); s.sp1.valueChanged.connect(s.on_life)
+        tm.lay.addWidget(s.frow('Aparece no quadro', s.sp0)); tm.lay.addWidget(s.frow('Visível até', s.sp1))
+        for txt, st_ in (('Aparecer a partir daqui', True), ('Sumir a partir daqui', False)):
+            bt = QPushButton(txt); bt.clicked.connect(lambda _=0, v=st_: s.life_here(v)); tm.lay.addWidget(bt)
+        sl.addWidget(tm)
+        s.det = Section('Detalhes'); s.tx = QLineEdit(); s.tx.setMaxLength(24); s.tx.setPlaceholderText('Texto do balão'); s.tx.textChanged.connect(s.on_text); s.det.lay.addWidget(s.tx)
+        s.bed = QPushButton(' Editar personagem'); s.bed.setIcon(icon('edit')); s.bed.clicked.connect(s.edit_sel); s.det.lay.addWidget(s.bed); sl.addWidget(s.det)
+        s.bdel = QPushButton(' Remover da cena'); s.bdel.setObjectName('danger'); s.bdel.setIcon(icon('trash', '#ff8585')); s.bdel.clicked.connect(s.ask_remove); sl.addWidget(s.bdel)
+        iv.addWidget(s.selp)
+        ft = Section('Ferramentas de edição'); s.snap = QCheckBox('Ímã: encaixar no ponto mais próximo'); s.snap.setChecked(True); ft.lay.addWidget(s.snap)
+        s.ik = QCheckBox('Cinemática inversa'); s.ik.setChecked(True); s.ik.setToolTip('Ao arrastar a ponta de um membro, os ossos anteriores acompanham o movimento.'); ft.lay.addWidget(s.ik)
+        s.ik_n = QSpinBox(); s.ik_n.setRange(2, 5); s.ik_n.setValue(2); ft.lay.addWidget(s.frow('Ossos afetados', s.ik_n))
+        hint = QLabel('Segure Shift ao arrastar para alternar entre cinemática inversa e girar só o osso.'); hint.setObjectName('muted'); hint.setWordWrap(True); ft.lay.addWidget(hint); iv.addWidget(ft)
+        cn = Section('Cena')
         for txt, key in (('Cor do fundo', 'bg'), ('Cor do boneco', 'ch')):
-            bb = QPushButton(txt); bb.clicked.connect(lambda _=0, k=key: s.pick(k)); r2.addWidget(bb)
-        r2.addStretch()
-        s.setStyleSheet("QPushButton{border:2px solid #14213d;border-radius:8px;padding:5px 10px;background:#fff;color:#14213d;font-weight:600}"
-                        "QPushButton:hover{background:#eef3f8}QPushButton#go{background:#ff5d3a;color:#fff;border-color:#ff5d3a}"
-                        "QPushButton#key{background:#ffb703;border-color:#ffb703;color:#14213d}")
+            bb = QPushButton(txt); bb.clicked.connect(lambda _=0, k=key: s.pick(k)); cn.lay.addWidget(bb)
+        bs = QPushButton(' Cenário'); bs.setIcon(icon('scene')); bs.setMenu(s.scn_menu); cn.lay.addWidget(bs); iv.addWidget(cn)
+        qa = Section('Animação rápida'); s.tpl = QComboBox(); s.tpl.addItem('Escolher…', ''); [s.tpl.addItem(a, b) for a, b in (('Andar', 'walk'), ('Acenar', 'wave'), ('Pular', 'jump'))]
+        s.tpl.activated.connect(s.apply_tpl); qa.lay.addWidget(s.frow('Modelo do boneco', s.tpl)); iv.addWidget(qa); iv.addStretch(1)
+        return w
+
+    def build_timeline(s):
+        w = QWidget(); w.setObjectName('panel'); w.setMinimumHeight(110); v = QVBoxLayout(w); v.setContentsMargins(10, 6, 10, 6); v.setSpacing(6)
+        hd = QHBoxLayout(); hd.setSpacing(6); v.addLayout(hd); lab = QLabel('TIMELINE'); lab.setObjectName('ph'); hd.addWidget(lab)
+        hd.addWidget(s.ibtn('first', 'Ir para o início', s.to_start))
+        s.bplay = QPushButton(' Reproduzir'); s.bplay.setObjectName('go'); s.bplay.setIcon(icon('play', '#ffffff')); s.bplay.setIconSize(QSize(18, 18)); s.bplay.setMinimumWidth(122)
+        s.bplay.clicked.connect(s.toggle_play); hd.addWidget(s.bplay)
+        s.loop = s.ibtn('loop', 'Repetir a animação', None, True); s.loop.setChecked(True); hd.addWidget(s.loop)
+        s.sframe = QSpinBox(); s.sframe.setRange(1, 48); s.sframe.setPrefix('Quadro '); s.sframe.valueChanged.connect(lambda v: s.on_scrub(v - 1)); hd.addWidget(s.sframe)
+        s.info = QLabel(); s.info.setObjectName('muted'); hd.addWidget(s.info); hd.addStretch(1)
+        lf = QLabel('FPS'); lf.setObjectName('muted'); hd.addWidget(lf); s.sfps = QSpinBox(); s.sfps.setRange(4, 30); s.sfps.setValue(12); s.sfps.valueChanged.connect(lambda v: setattr(s, 'fps', v)); hd.addWidget(s.sfps)
+        lq = QLabel('Quadros'); lq.setObjectName('muted'); hd.addWidget(lq); s.snf = QSpinBox(); s.snf.setRange(8, 240); s.snf.setValue(48); s.snf.valueChanged.connect(s.set_frames); hd.addWidget(s.snf)
+        le = QLabel('Suavização'); le.setObjectName('muted'); hd.addWidget(le); s.ease = QComboBox(); [s.ease.addItem(a, b) for a, b in (('Linear', 'lin'), ('Suave', 'io'), ('Quique', 'bounce'))]
+        s.ease.setCurrentIndex(1); s.ease.currentIndexChanged.connect(lambda: s.go(s.frame)); hd.addWidget(s.ease)
+        for txt, ic_, fn, nm in ((' Quadro-chave', 'key', s.add_key, 'key'), (' Remover', 'trash', s.del_key, ''), (' Limpar tudo', None, s.new_scene, '')):
+            bb = QPushButton(txt); bb.setObjectName(nm); bb.clicked.connect(fn)
+            if ic_: bb.setIcon(icon(ic_, UI_ACC if nm else '#c3c8d0'))
+            hd.addWidget(bb)
+        sc = QScrollArea(); sc.setWidgetResizable(True); s.track = Track(s); sc.setWidget(s.track); v.addWidget(sc, 1)
+        return w
+
+    # -- painéis: recolher, redimensionar e restaurar --
+    def set_panel(s, name, on):
+        sp, i = (s.vsplit, 1) if name == 'tl' else (s.hsplit, 0 if name == 'left' else 2); j = 0 if name == 'tl' else 1
+        sz = sp.sizes()
+        if on and sz[i] == 0: take = min(s.pw[name], max(0, sz[j] - 120)); sz[j] -= take; sz[i] = take
+        elif not on and sz[i] > 0: s.pw[name] = sz[i]; sz[j] += sz[i]; sz[i] = 0
+        sp.setSizes(sz); s.sync_panels()
+
+    def sync_panels(s):
+        a, b = s.hsplit.sizes(), s.vsplit.sizes()
+        for name, v_ in (('left', a[0]), ('right', a[2]), ('tl', b[1])):
+            if v_ > 0: s.pw[name] = v_
+        for act, btn, on in ((s.act_left, s.btn_left, a[0] > 0), (s.act_right, s.btn_right, a[2] > 0), (s.act_tl, None, b[1] > 0)):
+            act.blockSignals(True); act.setChecked(on); act.blockSignals(False)
+            if btn: btn.blockSignals(True); btn.setChecked(on); btn.blockSignals(False)
+
+    def default_layout(s):
+        """Disposição original: biblioteca à esquerda, propriedades à direita e timeline embaixo."""
+        s.pw = {'left': 232, 'right': 290, 'tl': 230}; W_, H_ = max(s.hsplit.width(), 1000), max(s.vsplit.height(), 700)
+        s.hsplit.setSizes([232, W_ - 522, 290]); s.vsplit.setSizes([H_ - 230, 230]); s.sync_panels()
+
+    def showEvent(s, e):
+        super().showEvent(e)
+        if not s._laid: s._laid = True; QTimer.singleShot(0, s.default_layout)
+
+    def zoom_view(s, f):
+        if s.vz is None: s.vz = s.stage.fit()
+        s.vz = max(.05, min(8.0, s.vz * f)); s.upd_zoomlab(); s.stage.update()
+    def upd_zoomlab(s): s.zlab.setText('%d%%' % round((s.vz or s.stage.fit()) / s.stage.fit() * 100))
+    def to_start(s): s.stop(); s.go(0)
+    def set_play_ui(s, on): s.bplay.setText(' Pausar' if on else ' Reproduzir'); s.bplay.setIcon(icon('pause' if on else 'play', '#ffffff'))
+    def on_pos(s, ax, v):
+        if s.live(): s.cur[s.sel][ax] = v; s.set_key(s.frame, s.cur); s.stage.update(); s.track.update()
+
+    def filter_lib(s, text=''):
+        t = text.lower().strip(); vis = {}
+        for name, cell, sec in s.lib_items: ok = t in name; cell.setVisible(ok); vis[id(sec)] = vis.get(id(sec), False) or ok
+        for name, cell, sec in s.lib_items: sec.setVisible(vis.get(id(sec), True))
 
     def slider(s, lo, hi, v, cb):
         w = QSlider(Qt.Orientation.Horizontal); w.setRange(lo, hi); w.setValue(v); w.valueChanged.connect(cb); return w
@@ -470,19 +729,30 @@ class Main(QMainWindow):
         for txt, fn in (('Novo', s.new_scene), ('Abrir projeto…', s.open_project), ('Salvar projeto…', s.save_project), ('Exportar vídeo MP4…', s.export_mp4),
                          ('Exportar personagem…', s.export_char), ('Importar personagem…', s.import_char)):
             a = QAction(txt, s); a.triggered.connect(lambda _=0, f=fn: f()); m.addAction(a)
+        v = s.menuBar().addMenu('Exibir')
+        s.act_left, s.act_right, s.act_tl = (QAction(t, s, checkable=True) for t in ('Biblioteca (painel esquerdo)', 'Propriedades (painel direito)', 'Timeline'))
+        for act, name in ((s.act_left, 'left'), (s.act_right, 'right'), (s.act_tl, 'tl')): act.triggered.connect(lambda on, n=name: s.set_panel(n, on)); v.addAction(act)
+        v.addSeparator(); r = QAction('Restaurar disposição original', s); r.triggered.connect(lambda: s.default_layout()); v.addAction(r)
 
     def rebuild_lib(s):
         while s.lib.count():
-            w = s.lib.takeAt(0).widget(); w.setParent(None); w.deleteLater()
-        kinds = ['boneco', 'gato'] + list(PROPS) + ['c%d' % i for i in sorted(CH)]
-        for i, k in enumerate(kinds):
-            cell = QWidget(); cl_ = QVBoxLayout(cell); cl_.setContentsMargins(0, 0, 0, 0); cl_.setSpacing(1)
-            emo = {'boneco': '🕺', 'gato': '🐱'}.get(k) or (PROPS[k][1] if k in PROPS else '🎨')
-            b = QPushButton(emo + '\n' + kind_name(k)); b.clicked.connect(lambda _=0, kk=k: s.add_obj(kk)); cl_.addWidget(b)
-            if is_cu(k):
-                e = QPushButton('✎ Editar'); e.clicked.connect(lambda _=0, kk=k: s.open_editor(int(kk[1:]))); cl_.addWidget(e)
-            s.lib.addWidget(cell, i // 2, i % 2)
-        s.lib.setRowStretch(len(kinds), 1)
+            w = s.lib.takeAt(0).widget()
+            if w: w.setParent(None); w.deleteLater()
+        s.lib_items = []
+        cats = (('Personagens', ['boneco', 'gato'] + ['c%d' % i for i in sorted(CH)]), ('Formas', ['bola', 'caixa', 'estrela', 'coracao', 'balao']), ('Cenário', ['arvore', 'casa', 'sol', 'nuvem']))
+        for title, kinds in cats:
+            sec = Section(title); g = QGridLayout(); g.setSpacing(6); sec.lay.addLayout(g)
+            for i, k in enumerate(kinds):
+                cell = QWidget(); cg = QGridLayout(cell); cg.setContentsMargins(0, 0, 0, 0); nm = kind_name(k)
+                b = QToolButton(); b.setObjectName('lib'); b.setText({'balao': 'Balão'}.get(k, nm if len(nm) <= 10 else nm[:9] + '…')); b.setIcon(icon('boneco' if is_cu(k) else k))
+                b.setIconSize(QSize(26, 26)); b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon); b.setFixedSize(62, 60); b.setToolTip('Adicionar "%s" à cena' % nm)
+                b.clicked.connect(lambda _=0, kk=k: s.add_obj(kk)); cg.addWidget(b, 0, 0)
+                if is_cu(k):
+                    e = QToolButton(); e.setObjectName('mini'); e.setIcon(icon('edit')); e.setIconSize(QSize(12, 12)); e.setFixedSize(20, 20); e.setToolTip('Editar personagem')
+                    e.clicked.connect(lambda _=0, kk=k: s.open_editor(int(kk[1:]))); cg.addWidget(e, 0, 0, Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignRight)
+                g.addWidget(cell, i // 3, i % 3); s.lib_items.append((nm.lower(), cell, sec))
+            s.lib.addWidget(sec)
+        s.lib.addStretch(1); s.filter_lib(s.search.text() if hasattr(s, 'search') else '')
 
     # ---- modelo ----
     def fix(s, p):
@@ -527,14 +797,15 @@ class Main(QMainWindow):
     def refresh(s):
         s.busy = True
         s.scrub.setRange(0, s.N - 1); s.scrub.setValue(s.frame); s.czoom.setValue(round(s.cam['z'] * 100))
-        s.info.setText('Quadro %d / %d     %d quadro(s)-chave' % (s.frame + 1, s.N, len(s.K)))
+        s.info.setText('%.2fs / %.2fs   ·   %d quadro(s)-chave' % (s.frame / s.fps, s.N / s.fps, len(s.K))); s.sframe.setMaximum(s.N); s.sframe.setValue(s.frame + 1)
         ob = s.ob_of(s.sel); s.selp.setVisible(bool(ob))
         if ob:
             q = s.cur.get(ob['id'], ob['b']); s.sn.setText('<b>%s</b>' % kind_name(ob['k']))
             s.sz.setValue(round(q['s'] * 100)); s.rt.setValue(round(rd(q['r'])))
             s.sp0.setMaximum(s.N); s.sp1.setMaximum(s.N); s.sp0.setValue(ob.get('f0', 0) + 1); s.sp1.setValue(0 if ob.get('f1') is None else ob['f1'] + 1)
-            s.tx.setVisible(ob['k'] == 'balao'); s.tx.setText(ob.get('t', '')); s.bed.setVisible(is_cu(ob['k']))
-        s.busy = False; s.track.update(); s.stage.update()
+            s.tx.setVisible(ob['k'] == 'balao'); s.tx.setText(ob.get('t', '')); s.bed.setVisible(is_cu(ob['k'])); s.det.setVisible(ob['k'] == 'balao' or is_cu(ob['k']))
+            s.px.setValue(q['x']); s.py.setValue(q['y'])
+        s.nosel.setVisible(not ob); s.busy = False; s.track.sync(); s.track.update(); s.stage.update(); s.upd_zoomlab()
 
     def ob_of(s, i): return next((o for o in s.OB if o['id'] == i), None)
 
@@ -595,7 +866,7 @@ class Main(QMainWindow):
         s.thru = on
         if on and s.cam_mode: s.bcam.setChecked(False)
         s.stage.update()
-    def center_view(s): s.vx, s.vy, s.vz = 320.0, 200.0, None; s.stage.update()
+    def center_view(s): s.vx, s.vy, s.vz = 320.0, 200.0, None; s.upd_zoomlab(); s.stage.update()
 
     # ---- cenários ----
     def set_scn(s, t): s.scn['tipo'] = t; s.stage.update()
@@ -819,16 +1090,16 @@ class Main(QMainWindow):
     def toggle_play(s): s.stop() if s.playing else s.play()
     def play(s):
         if not s.K and not s.CK: return
-        s.playing = True; s.bplay.setText('❚❚ Pausar'); s.frame = 0; s.cur = s.pose_at(0); s.cam = s.cam_at(0); s.t0 = time.perf_counter(); s.timer.start(16)
+        s.playing = True; s.set_play_ui(True); s.frame = 0; s.cur = s.pose_at(0); s.cam = s.cam_at(0); s.t0 = time.perf_counter(); s.timer.start(16)
     def stop(s):
-        s.playing = False; s.timer.stop(); s.bplay.setText('▶ Reproduzir'); s.stage.update()
+        s.playing = False; s.timer.stop(); s.set_play_ui(False); s.stage.update()
     def tick(s):
         f = int((time.perf_counter() - s.t0) * s.fps)
         if f >= s.N:
             if s.loop.isChecked(): s.t0 = time.perf_counter(); f = 0
             else: s.stop(); s.go(s.N - 1); return
         s.frame = f; s.cur = s.pose_at(f); s.cam = s.cam_at(f); s.busy = True; s.scrub.setValue(f); s.busy = False
-        s.info.setText('Quadro %d / %d' % (f + 1, s.N)); s.stage.update(); s.track.update()
+        s.info.setText('%.2fs / %.2fs' % (f / s.fps, s.N / s.fps)); s.sframe.blockSignals(True); s.sframe.setValue(f + 1); s.sframe.blockSignals(False); s.stage.update(); s.track.update()
 
     def apply_tpl(s, _):
         v = s.tpl.currentData(); s.tpl.setCurrentIndex(0)
@@ -1352,18 +1623,18 @@ def smoke():
 
 
 def apply_theme(app):
-    """Tema claro fixo: evita letras brancas em fundo branco quando o Windows está no modo escuro."""
+    """Tema escuro em tons de cinza com destaque laranja (igual em qualquer modo do Windows)."""
     app.setStyle('Fusion')
-    try: app.styleHints().setColorScheme(Qt.ColorScheme.Light)
+    try: app.styleHints().setColorScheme(Qt.ColorScheme.Dark)
     except Exception: pass
     pal = QPalette(); R = QPalette.ColorRole
-    for role, col in ((R.Window, '#eef3f8'), (R.WindowText, INK), (R.Base, '#ffffff'), (R.AlternateBase, '#eef3f8'),
-                      (R.Text, INK), (R.Button, '#ffffff'), (R.ButtonText, INK), (R.Highlight, '#ff5d3a'),
-                      (R.HighlightedText, '#ffffff'), (R.ToolTipBase, '#ffffff'), (R.ToolTipText, INK),
-                      (R.PlaceholderText, '#5c6b85'), (R.Link, '#2a6fdb'), (R.BrightText, '#ffffff')):
+    for role, col in ((R.Window, '#1c1e22'), (R.WindowText, UI_TXT), (R.Base, '#17181b'), (R.AlternateBase, '#24272c'), (R.Text, UI_TXT),
+                      (R.Button, '#2d3138'), (R.ButtonText, UI_TXT), (R.Highlight, UI_ACC), (R.HighlightedText, '#ffffff'),
+                      (R.ToolTipBase, '#2d3138'), (R.ToolTipText, UI_TXT), (R.PlaceholderText, '#6f7681'), (R.Link, '#5aa2ff'), (R.BrightText, '#ffffff'),
+                      (R.Light, '#3a3f48'), (R.Midlight, '#32363d'), (R.Mid, '#32363d'), (R.Dark, '#15161a'), (R.Shadow, '#0e0f11')):
         pal.setColor(role, QColor(col))
-    for role in (R.WindowText, R.Text, R.ButtonText): pal.setColor(QPalette.ColorGroup.Disabled, role, QColor('#9aa7bd'))
-    app.setPalette(pal)
+    for role in (R.WindowText, R.Text, R.ButtonText): pal.setColor(QPalette.ColorGroup.Disabled, role, QColor('#6c717a'))
+    app.setPalette(pal); app.setStyleSheet(QSS)
 
 
 def main():
